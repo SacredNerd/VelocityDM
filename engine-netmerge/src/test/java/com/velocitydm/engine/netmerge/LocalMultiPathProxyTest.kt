@@ -322,9 +322,15 @@ class LocalMultiPathProxyTest {
                 assertEquals(-1, nextByte)
 
                 // Subsequent connections to stopped proxy port must be refused
-                val connectFailed = runCatching {
-                    Socket().use { s -> s.connect(InetSocketAddress("127.0.0.1", port), 1_000) }
-                }.isFailure
+                // (allow brief Linux kernel socket teardown after ServerSocket.close)
+                var connectFailed = false
+                for (attempt in 0 until 20) {
+                    connectFailed = runCatching {
+                        Socket().use { s -> s.connect(InetSocketAddress("127.0.0.1", port), 1_000) }
+                    }.isFailure
+                    if (connectFailed) break
+                    Thread.sleep(25L)
+                }
                 assertTrue(connectFailed)
             } finally {
                 runCatching { client.close() }
