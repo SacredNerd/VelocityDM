@@ -13,22 +13,29 @@
 
 ## 📸 Screenshots
 
-> Drop your screenshots into `docs/screenshots/` with these filenames to populate the gallery automatically.
+| Turbo-Merge Downloads | Smart Download Sheet | YouTube & Social (`yt-dlp`) |
+| :---: | :---: | :---: |
+| <img src="docs/screenshots/01-downloads-turbomerge.jpg" width="230" alt="Downloads Dashboard"/> | <img src="docs/screenshots/02-download-sheet.jpg" width="230" alt="Smart Download Sheet"/> | <img src="docs/screenshots/04-social-ytdlp-sheet.jpg" width="230" alt="Social Media Formats"/> |
+| **Live Wi-Fi + Cellular aggregation** | **Resumable badge & Clock Schedule** | **4K / HD / MP3 format pills** |
 
-| Downloads & Live Speed | Smart Download Sheet |
-| :---: | :---: |
-| ![Downloads Dashboard](docs/screenshots/01-downloads.png) | ![Download Interceptor](docs/screenshots/02-download-sheet.png) |
-| **Multi-path Wi-Fi + Cellular live meter** | **Swipe-to-Download, Resume badge & Clock Schedule** |
+| Smart Browser + uBlock | Dual-Pane File Manager | Music Player & Synced Lyrics |
+| :---: | :---: | :---: |
+| <img src="docs/screenshots/06-browser-menu.jpg" width="230" alt="Smart Browser Menu"/> | <img src="docs/screenshots/08-file-manager-dual-pane.jpg" width="230" alt="Dual-Pane File Manager"/> | <img src="docs/screenshots/10-music-lyrics.jpg" width="230" alt="Music Player Synced Lyrics"/> |
+| **uBlock Origin, Sniffer & Grabber** | **Split-pane P1/P2 explorer** | **Karaoke-synced `.lrc` lyrics** |
 
-| Smart Browser + uBlock | Dual-Pane File Manager |
-| :---: | :---: |
-| ![Smart Browser](docs/screenshots/03-browser.png) | ![Dual-Pane File Manager](docs/screenshots/04-file-manager.png) |
-| **uBlock Origin filtering & Media Sniffer** | **Split-pane explorer, ZIP/RAR/7Z & Trash bin** |
+<details>
+<summary><b>More screenshots (Expanded options, Video Player, Metadata Editor & Settings)</b></summary>
+<br/>
 
-| Built-in Media & Music Player | Settings & Control |
-| :---: | :---: |
-| ![Media Player](docs/screenshots/05-media-player.png) | ![Control Settings](docs/screenshots/06-settings.png) |
-| **Sync lyrics, Romanization & background audio** | **Connections, Speed Caps, Cellular Cap & SAF** |
+| Expanded Sheet Options | Browser Home | File Tree Explorer | Music Player |
+| :---: | :---: | :---: | :---: |
+| <img src="docs/screenshots/03-download-sheet-options.jpg" width="190" alt="Download Options"/> | <img src="docs/screenshots/05-browser-home.jpg" width="190" alt="Browser Home"/> | <img src="docs/screenshots/07-file-manager.jpg" width="190" alt="File Manager"/> | <img src="docs/screenshots/09-music-player.jpg" width="190" alt="Music Player"/> |
+
+| Metadata & Lyrics Editor | Settings & Control | Video Player | Video Track Menu |
+| :---: | :---: | :---: | :---: |
+| <img src="docs/screenshots/11-music-metadata-editor.jpg" width="190" alt="Fix Metadata"/> | <img src="docs/screenshots/14-settings.jpg" width="190" alt="Settings"/> | <img src="docs/screenshots/12-video-player.jpg" width="260" alt="Video Player"/> | <img src="docs/screenshots/13-video-player-menu.jpg" width="260" alt="Video Track Menu"/> |
+
+</details>
 
 ---
 
