@@ -727,4 +727,76 @@ class MultiPartHttpEngineTest {
             assertTrue("Expected retry attempt >= 2, got ${probeAttempts.get()}", probeAttempts.get() >= 2)
         }
     }
+
+    @Test
+    fun `fast worker steals remaining bytes from slow worker without data corruption`() = runBlocking {
+        val payload = ByteArray(2_400_000) { idx -> ((idx * 19 + 5) and 0xFF).toByte() }
+        val rangeRequests = CopyOnWriteArrayList<Pair<Long, Long>>()
+
+        TestHttpServer { req, out, _ ->
+            val range = parseRangeHeader(req.headers["range"])
+            if (range != null) {
+                if (!(range.first == 0L && range.second == 0L)) {
+                    rangeRequests.add(range)
+                }
+                if (range.first == 1_200_000L) {
+                    // Simulate a slow link on part 1 so worker 0 finishes part 0 and steals from part 1
+                    val clampedEnd = range.second.coerceAtMost(payload.size.toLong() - 1L)
+                    val len = (clampedEnd - range.first + 1L).toInt()
+                    val hdr = buildString {
+                        append("HTTP/1.1 206 Partial Content\r\n")
+                        append("Content-Type: application/octet-stream\r\n")
+                        append("Accept-Ranges: bytes\r\n")
+                        append("Content-Range: bytes ${range.first}-$clampedEnd/${payload.size}\r\n")
+                        append("Content-Length: $len\r\n")
+                        append("Connection: close\r\n\r\n")
+                    }.toByteArray(StandardCharsets.UTF_8)
+                    out.write(hdr)
+                    var pos = range.first.toInt()
+                    val endIdx = clampedEnd.toInt()
+                    val firstBurst = minOf(65_536, endIdx - pos + 1)
+                    out.write(payload, pos, firstBurst)
+                    out.flush()
+                    pos += firstBurst
+                    while (pos <= endIdx) {
+                        Thread.sleep(25L)
+                        val chunk = minOf(32_768, endIdx - pos + 1)
+                        out.write(payload, pos, chunk)
+                        out.flush()
+                        pos += chunk
+                    }
+                } else {
+                    writeBytesRangeResponse(out, payload, range.first, range.second)
+                }
+            } else {
+                val hdr = "HTTP/1.1 200 OK\r\nContent-Length: ${payload.size}\r\nConnection: close\r\n\r\n"
+                out.write(hdr.toByteArray())
+                out.write(payload)
+                out.flush()
+            }
+        }.use { server ->
+            val (engine, dao, _) = createEngine()
+            val id = "dl-work-steal"
+            val entity = DownloadEntity(
+                id = id,
+                url = server.url("/steal.bin"),
+                fileName = "steal.bin",
+                sourceType = DownloadSourceType.HTTP,
+                connections = 2
+            )
+            dao.upsert(entity)
+
+            assertTrue(engine.enqueue(entity, emptyMap(), maxConnections = 2))
+            val finished = awaitTerminalStatus(dao, id, timeoutMs = 15_000L)
+
+            assertEquals(DownloadStatus.COMPLETED, finished.status)
+            assertEquals(2, finished.connections)
+            assertTrue(
+                "Expected work-stealing to issue >= 3 part range requests, got ${rangeRequests.size}: $rangeRequests",
+                rangeRequests.size >= 3
+            )
+            val exportedFile = File(java.net.URI(finished.finalUri!!))
+            assertArrayEquals(payload, exportedFile.readBytes())
+        }
+    }
 }

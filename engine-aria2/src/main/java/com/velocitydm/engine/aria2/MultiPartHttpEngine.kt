@@ -53,6 +53,7 @@ import java.nio.ByteBuffer
 import java.nio.channels.FileChannel
 import java.util.Locale
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
@@ -207,6 +208,7 @@ class MultiPartHttpEngine internal constructor(
 
     companion object {
         private const val MIN_MULTIPART_BYTES = 1024L * 1024L // 1 MB
+        internal const val MIN_STEAL_REMAINING_BYTES = 512L * 1024L // 512 KB
         private const val PROGRESS_INTERVAL_MS = 400L
         private const val BUFFER_SIZE = 64 * 1024
         private const val CONNECT_TIMEOUT_MS = 12_000
@@ -300,15 +302,30 @@ class MultiPartHttpEngine internal constructor(
     private class PartState(
         val index: Int,
         val start: Long,
-        val end: Long,
+        end: Long,
         initialDownloaded: Long,
-        var networkTag: Char
+        @Volatile var networkTag: Char
     ) {
+        val rangeLock = Any()
         val isUnbounded: Boolean = end < 0L
-        val length: Long = if (end >= start) end - start + 1L else -1L
+        @Volatile
+        var end: Long = end
+            private set
+        val length: Long
+            get() = if (end >= start) end - start + 1L else -1L
         val downloaded = AtomicLong(
-            if (length > 0L) initialDownloaded.coerceIn(0L, length) else initialDownloaded.coerceAtLeast(0L)
+            if (end >= start) initialDownloaded.coerceIn(0L, end - start + 1L)
+            else initialDownloaded.coerceAtLeast(0L)
         )
+
+        fun remainingBytes(): Long {
+            if (isUnbounded) return Long.MAX_VALUE
+            return (end - (start + downloaded.get()) + 1L).coerceAtLeast(0L)
+        }
+
+        fun shrinkEnd(newEnd: Long) {
+            end = newEnd
+        }
     }
 
     private class DownloadSession(
@@ -320,13 +337,16 @@ class MultiPartHttpEngine internal constructor(
         val turboMerge: Boolean,
         val stagingFile: File,
         val metaFile: File,
-        val parts: List<PartState>,
+        initialParts: List<PartState>,
         val cookieJar: SessionCookieJar
     ) {
+        val workerCount: Int = initialParts.size.coerceAtLeast(1)
+        val parts = CopyOnWriteArrayList<PartState>(initialParts)
+        val partsLock = Any()
         val metaLock = Any()
         @Volatile var fallbackSinglePart: PartState? = null
 
-        fun currentParts(): List<PartState> = fallbackSinglePart?.let { listOf(it) } ?: parts
+        fun currentParts(): List<PartState> = fallbackSinglePart?.let { listOf(it) } ?: parts.toList()
     }
 
     /**
@@ -493,7 +513,7 @@ class MultiPartHttpEngine internal constructor(
                 turboMerge = latestEntity.turboMerge,
                 stagingFile = stagingFile,
                 metaFile = metaFile,
-                parts = parts,
+                initialParts = parts,
                 cookieJar = cookieJar
             )
 
@@ -522,7 +542,7 @@ class MultiPartHttpEngine internal constructor(
                     totalBytes = probe.totalBytes.coerceAtLeast(0L),
                     downloadedBytes = seededBytes,
                     speedBytesPerSec = 0L,
-                    connections = parts.size,
+                    connections = session.workerCount,
                     partsProgress = formatPartsProgress(parts),
                     status = DownloadStatus.ACTIVE,
                     headersJson = serializedHeaders,
@@ -725,7 +745,7 @@ class MultiPartHttpEngine internal constructor(
                                 turboMerge = latestEntity.turboMerge,
                                 stagingFile = stagingFile,
                                 metaFile = metaFile,
-                                parts = parts,
+                                initialParts = parts,
                                 cookieJar = cookieJar
                             )
 
@@ -737,7 +757,7 @@ class MultiPartHttpEngine internal constructor(
                                     totalBytes = metadata.totalBytes,
                                     downloadedBytes = parts.sumOf { it.downloaded.get() },
                                     speedBytesPerSec = 0L,
-                                    connections = parts.size,
+                                    connections = session.workerCount,
                                     partsProgress = formatPartsProgress(parts),
                                     status = DownloadStatus.ACTIVE,
                                     stagingPath = stagingFile.absolutePath,
@@ -967,7 +987,7 @@ class MultiPartHttpEngine internal constructor(
                                         totalBytes = session.totalBytes,
                                         downloadedBytes = currentBytes,
                                         speedBytesPerSec = speed,
-                                        connections = partsSnapshot.size,
+                                        connections = session.workerCount,
                                         partsProgress = formatPartsProgress(partsSnapshot),
                                         stagingPath = session.stagingFile.absolutePath,
                                         errorMessage = null
@@ -978,23 +998,30 @@ class MultiPartHttpEngine internal constructor(
                     }
                 }
 
-                // Download all fixed parts simultaneously (or fall back on 403/429 or ignored Range)
+                // Download all initial parts simultaneously, with dynamic work-stealing
+                // so fast interfaces (e.g. Wi-Fi) never stall waiting on slower ones.
                 try {
                     coroutineScope {
-                        session.parts.map { part ->
+                        val initialParts = session.parts.toList()
+                        initialParts.map { initialPart ->
+                            val workerTag = initialPart.networkTag
                             async(Dispatchers.IO) {
-                                downloadPart(
-                                    downloadId = session.id,
-                                    url = session.url,
-                                    fileName = session.fileName,
-                                    headers = headers,
-                                    part = part,
-                                    totalParts = session.parts.size,
-                                    sessionTotalBytes = session.totalBytes,
-                                    channel = channel!!,
-                                    acceptsRanges = session.acceptsRanges,
-                                    cookieJar = session.cookieJar
-                                )
+                                var currentPart: PartState? = initialPart
+                                while (currentPart != null) {
+                                    downloadPart(
+                                        downloadId = session.id,
+                                        url = session.url,
+                                        fileName = session.fileName,
+                                        headers = headers,
+                                        part = currentPart,
+                                        totalParts = session.workerCount,
+                                        sessionTotalBytes = session.totalBytes,
+                                        channel = channel!!,
+                                        acceptsRanges = session.acceptsRanges,
+                                        cookieJar = session.cookieJar
+                                    )
+                                    currentPart = stealWorkChunk(session, workerTag)
+                                }
                             }
                         }.awaitAll()
                     }
@@ -1111,7 +1138,7 @@ class MultiPartHttpEngine internal constructor(
                         totalBytes = finalTotal,
                         downloadedBytes = finalTotal,
                         speedBytesPerSec = 0L,
-                        connections = activeParts.size,
+                        connections = if (session.fallbackSinglePart != null) 1 else session.workerCount,
                         partsProgress = activeParts.joinToString(",") { "${it.networkTag}:1.00" },
                         finalUri = exportedUri,
                         errorMessage = null
@@ -1276,22 +1303,28 @@ class MultiPartHttpEngine internal constructor(
                         val read = stream.read(buffer)
                         if (read == -1) break
                         if (read > 0) {
-                            val toWrite = if (part.isUnbounded) {
-                                read
-                            } else {
-                                val remainingInPart = (part.length - part.downloaded.get()).coerceAtLeast(0L)
-                                minOf(read.toLong(), remainingInPart).toInt()
+                            val toWrite: Int
+                            synchronized(part.rangeLock) {
+                                val curDownloaded = part.downloaded.get()
+                                toWrite = if (part.isUnbounded) {
+                                    read
+                                } else {
+                                    val remainingInPart = (part.end - (part.start + curDownloaded) + 1L)
+                                        .coerceAtLeast(0L)
+                                    minOf(read.toLong(), remainingInPart).toInt()
+                                }
+                                if (toWrite > 0) {
+                                    val writePos = part.start + curDownloaded
+                                    val byteBuffer = ByteBuffer.wrap(buffer, 0, toWrite)
+                                    var offset = 0
+                                    while (byteBuffer.hasRemaining()) {
+                                        val written = channel.write(byteBuffer, writePos + offset)
+                                        offset += written
+                                    }
+                                    part.downloaded.addAndGet(toWrite.toLong())
+                                }
                             }
                             if (toWrite <= 0) break
-
-                            val writePos = part.start + part.downloaded.get()
-                            val byteBuffer = ByteBuffer.wrap(buffer, 0, toWrite)
-                            var offset = 0
-                            while (byteBuffer.hasRemaining()) {
-                                val written = channel.write(byteBuffer, writePos + offset)
-                                offset += written
-                            }
-                            part.downloaded.addAndGet(toWrite.toLong())
                             network.recordBytes(
                                 isCellular = (activeTag == 'C'),
                                 bytes = toWrite.toLong()
@@ -1337,6 +1370,47 @@ class MultiPartHttpEngine internal constructor(
         }
 
         throw lastError ?: IOException("Part ${part.index} failed after $MAX_PART_RETRIES retries")
+    }
+
+    private fun stealWorkChunk(session: DownloadSession, workerTag: Char): PartState? {
+        if (!session.acceptsRanges || session.fallbackSinglePart != null) return null
+        if (cancelledIds.contains(session.id) || pausedIds.contains(session.id)) return null
+
+        synchronized(session.partsLock) {
+            var bestPart: PartState? = null
+            var bestRemaining = 0L
+            for (candidate in session.parts) {
+                if (candidate.isUnbounded) continue
+                val rem = candidate.remainingBytes()
+                if (rem > bestRemaining) {
+                    bestRemaining = rem
+                    bestPart = candidate
+                }
+            }
+            val target = bestPart ?: return null
+            if (bestRemaining < MIN_STEAL_REMAINING_BYTES) return null
+
+            synchronized(target.rangeLock) {
+                val curEnd = target.end
+                val cursor = target.start + target.downloaded.get()
+                val remaining = curEnd - cursor + 1L
+                if (remaining < MIN_STEAL_REMAINING_BYTES) return null
+
+                val stealStart = cursor + (remaining / 2L)
+                if (stealStart <= cursor || stealStart > curEnd) return null
+
+                target.shrinkEnd(stealStart - 1L)
+                val stolen = PartState(
+                    index = session.parts.size,
+                    start = stealStart,
+                    end = curEnd,
+                    initialDownloaded = 0L,
+                    networkTag = workerTag
+                )
+                session.parts.add(stolen)
+                return stolen
+            }
+        }
     }
 
     private fun handleHttpErrorCode(

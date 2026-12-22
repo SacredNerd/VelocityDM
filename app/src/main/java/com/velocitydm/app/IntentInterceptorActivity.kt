@@ -71,6 +71,7 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
 import coil.compose.AsyncImage
 import com.velocitydm.core.storage.db.DownloadDao
@@ -489,6 +490,7 @@ private fun CredStyleDownloadSheet(
     var probedMimeType by remember { mutableStateOf<String?>(null) }
     var isResolvingStreamUrl by remember { mutableStateOf(false) }
     var isCheckingDuplicate by remember { mutableStateOf(false) }
+    var supportsResume by remember { mutableStateOf<Boolean?>(null) }
     var scheduleForLater by remember { mutableStateOf(false) }
     var scheduleStartMinute by remember { mutableIntStateOf(0) }
 
@@ -590,6 +592,7 @@ private fun CredStyleDownloadSheet(
         totalBytes = probe.totalBytes
         httpStatusCode = probe.httpStatusCode
         probedMimeType = probe.mimeType
+        supportsResume = probe.supportsRanges
         if (refererInput.isBlank() && !probe.inferredReferer.isNullOrBlank()) {
             refererInput = probe.inferredReferer
         }
@@ -613,6 +616,7 @@ private fun CredStyleDownloadSheet(
         if (urlProbeHelper.isMagnetOrTorrent(rawUrl)) {
             sourceType = DownloadSourceType.TORRENT
             sourceBadge = "MAGNET • TORRENT"
+            supportsResume = true
             fileName = suggestedName?.takeIf { it.isNotBlank() }
                 ?: urlProbeHelper.extractMagnetDisplayName(rawUrl)
                 ?: "torrent_${System.currentTimeMillis()}"
@@ -724,6 +728,7 @@ private fun CredStyleDownloadSheet(
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     Row(
+                        modifier = Modifier.weight(1f, fill = false),
                         horizontalArrangement = Arrangement.spacedBy(6.dp),
                         verticalAlignment = Alignment.CenterVertically
                     ) {
@@ -737,6 +742,21 @@ private fun CredStyleDownloadSheet(
                             Text(
                                 text = "NEW DOWNLOAD",
                                 style = NeoPopTypography.LabelUppercase.copy(color = ObsidianColors.ElectricMint)
+                            )
+                        }
+                        if (!isProbing && supportsResume != null) {
+                            Text(
+                                text = if (supportsResume == true) "• RESUMABLE" else "• NO RESUME",
+                                style = NeoPopTypography.LabelUppercase.copy(
+                                    fontSize = 9.sp,
+                                    color = if (supportsResume == true) {
+                                        ObsidianColors.ElectricMint.copy(alpha = 0.7f)
+                                    } else {
+                                        ObsidianColors.NeoGold.copy(alpha = 0.7f)
+                                    }
+                                ),
+                                maxLines = 1,
+                                softWrap = false
                             )
                         }
                         if (!isProbing && httpStatusCode >= 400) {
