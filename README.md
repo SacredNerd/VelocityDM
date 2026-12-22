@@ -75,6 +75,13 @@ cd VelocityDM
 
 ---
 
+## ✨ Inspiration & Credits
+
+- **Net-Merge** — inspiration for the dual-link Wi-Fi + Cellular network aggregation engine (`engine-netmerge`).
+- **X-plore** — inspiration for the dual-pane file manager & explorer workflow (`feature-filemanager`).
+
+---
+
 ## 📄 License
 
 Licensed under the **GNU General Public License v3.0** — see [LICENSE](LICENSE) for details.
