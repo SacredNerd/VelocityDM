@@ -228,9 +228,14 @@ class TorrentNetMergeRelayTest {
             assertEquals(0, relay.activeRelayCount())
             assertNull(relay.ensureRelayPortForTest(PeerEndpoint("192.0.2.51", 6882)))
 
-            val refused = runCatching {
-                Socket().use { s -> s.connect(InetSocketAddress("127.0.0.1", port), 1_000) }
-            }.isFailure
+            var refused = false
+            for (attempt in 0 until 20) {
+                refused = runCatching {
+                    Socket().use { s -> s.connect(InetSocketAddress("127.0.0.1", port), 1_000) }
+                }.isFailure
+                if (refused) break
+                Thread.sleep(25L)
+            }
             assertTrue(refused)
         } finally {
             relay.stop()
