@@ -1,0 +1,8 @@
+Velocity is an all-in-one Android download manager, privacy-focused web browser, and dual-pane file manager.
+
+Key Features:
+- Multi-connection HTTP/HTTPS/FTP downloads powered by aria2 and multi-part merging
+- BitTorrent and magnet link support with file selection and sequential piece ordering
+- Smart browser with built-in uBlock Origin / EasyList filtering, media sniffer, and private tabs
+- Dual-pane file manager with archive extraction (ZIP, RAR, 7Z, TAR), built-in media/document viewers, and trash bin
+- Download scheduler, speed limiter, cellular data cap, and unrestricted background download support

@@ -1,0 +1,1 @@
+Fast download manager, smart browser with ad-blocker, and dual-pane file manager.

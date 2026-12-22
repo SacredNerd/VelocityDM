@@ -1,0 +1,3 @@
+- Initial upload-ready full release build with ABI splits and R8 optimization
+- Added initial unrestricted battery optimization prompt and Control settings status
+- Included fastlane store metadata and GitHub release workflow
