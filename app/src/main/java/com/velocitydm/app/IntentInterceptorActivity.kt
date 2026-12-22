@@ -1,5 +1,6 @@
 package com.velocitydm.app
 
+import android.app.TimePickerDialog
 import android.content.Context
 import android.content.Intent
 import android.os.Bundle
@@ -55,6 +56,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -87,6 +89,7 @@ import com.velocitydm.core.ui.theme.ObsidianColors
 import com.velocitydm.core.ui.theme.VelocityTheme
 import com.velocitydm.core.ui.util.Formatters
 import com.velocitydm.engine.aria2.DownloadCoordinator
+import com.velocitydm.engine.aria2.DownloadForegroundService
 import com.velocitydm.engine.aria2.DownloadScheduleManager
 import com.velocitydm.engine.aria2.TorrentFileInfo
 import com.velocitydm.engine.ytdlp.MediaFormatOption
@@ -270,7 +273,16 @@ class IntentInterceptorActivity : ComponentActivity() {
                     if (!settingsRepository.settings.first().scheduleEnabled) {
                         settingsRepository.setScheduleEnabled(true)
                     }
-                    DownloadScheduleManager.syncAlarm(this@IntentInterceptorActivity, settingsRepository.settings.first())
+                    val updated = settingsRepository.settings.first()
+                    DownloadScheduleManager.syncAlarm(this@IntentInterceptorActivity, updated)
+                    if (DownloadScheduleHelper.isWithinWindow(
+                            DownloadScheduleHelper.currentMinuteOfDay(),
+                            updated.scheduleStartMinuteOfDay,
+                            updated.scheduleEndMinuteOfDay
+                        )
+                    ) {
+                        DownloadForegroundService.start(this@IntentInterceptorActivity)
+                    }
                 }
             }
         }
@@ -478,7 +490,7 @@ private fun CredStyleDownloadSheet(
     var isResolvingStreamUrl by remember { mutableStateOf(false) }
     var isCheckingDuplicate by remember { mutableStateOf(false) }
     var scheduleForLater by remember { mutableStateOf(false) }
-    var scheduleWindowLabel by remember { mutableStateOf("00:00–06:00") }
+    var scheduleStartMinute by remember { mutableIntStateOf(0) }
 
     val streamViewerType = remember(sourceType, resolvedUrl, fileName, probedMimeType, selectedFormat) {
         when (sourceType) {
@@ -596,7 +608,7 @@ private fun CredStyleDownloadSheet(
         maxConnections = settings.maxConnections
         btSequential = settings.torrentSequentialDownload
         selectedSafUri = settings.safTreeUri
-        scheduleWindowLabel = "${DownloadScheduleHelper.formatMinuteOfDay(settings.scheduleStartMinuteOfDay)}–${DownloadScheduleHelper.formatMinuteOfDay(settings.scheduleEndMinuteOfDay)}"
+        scheduleStartMinute = settings.scheduleStartMinuteOfDay
 
         if (urlProbeHelper.isMagnetOrTorrent(rawUrl)) {
             sourceType = DownloadSourceType.TORRENT
@@ -745,14 +757,112 @@ private fun CredStyleDownloadSheet(
                             )
                         }
                     }
+                    fun launchStreamPreview() {
+                        if (isResolvingStreamUrl || streamViewerType == null) return
+                        haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                        val displayTitle = resolveFinalFileName(fileName, socialInfo, selectedFormat)
+                        if (sourceType == DownloadSourceType.SOCIAL_MEDIA) {
+                            isResolvingStreamUrl = true
+                            val isAudio = streamViewerType == ViewerType.AUDIO
+                            scope.launch {
+                                val res = ytDlpExtractor.resolveDirectStreamUrl(
+                                    url = resolvedUrl,
+                                    isAudioOnly = isAudio,
+                                    cookiesHeader = cookies
+                                )
+                                isResolvingStreamUrl = false
+                                res.onSuccess { streamUrl ->
+                                    FileViewerActivity.launchUri(
+                                        context = context,
+                                        uriString = streamUrl,
+                                        fileName = displayTitle,
+                                        forcedViewer = streamViewerType
+                                    )
+                                }.onFailure { err ->
+                                    android.widget.Toast.makeText(
+                                        context,
+                                        "Stream failed: ${err.message ?: "Unavailable"}",
+                                        android.widget.Toast.LENGTH_SHORT
+                                    ).show()
+                                }
+                            }
+                        } else {
+                            val streamHeaders = buildMap {
+                                if (!cookies.isNullOrBlank()) put("Cookie", cookies)
+                                if (!userAgent.isNullOrBlank()) put("User-Agent", userAgent)
+                                val effRef = refererInput.trim()
+                                if (effRef.isNotBlank()) put("Referer", effRef)
+                            }
+                            FileViewerActivity.launchUri(
+                                context = context,
+                                uriString = resolvedUrl,
+                                fileName = displayTitle,
+                                forcedViewer = streamViewerType,
+                                httpHeaders = streamHeaders
+                            )
+                        }
+                    }
+
                     Row(
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        horizontalArrangement = Arrangement.spacedBy(10.dp),
                         verticalAlignment = Alignment.CenterVertically
                     ) {
                         if (totalBytes > 0L) {
                             Text(
                                 text = Formatters.formatBytes(totalBytes),
                                 style = NeoPopTypography.MetricMedium.copy(color = ObsidianColors.ElectricMint)
+                            )
+                        }
+                        if (!fromInAppBrowser && !isProbing && streamViewerType != null) {
+                            val playDesc = if (streamViewerType == ViewerType.AUDIO) {
+                                "Play audio in app"
+                            } else {
+                                "Play video in app"
+                            }
+                            if (isResolvingStreamUrl) {
+                                CircularProgressIndicator(
+                                    color = ObsidianColors.ElectricMint,
+                                    strokeWidth = 2.dp,
+                                    modifier = Modifier.size(18.dp)
+                                )
+                            } else {
+                                Icon(
+                                    imageVector = Icons.Default.PlayArrow,
+                                    contentDescription = playDesc,
+                                    tint = ObsidianColors.ElectricMint,
+                                    modifier = Modifier
+                                        .size(22.dp)
+                                        .clickable { launchStreamPreview() }
+                                )
+                            }
+                        }
+                        if (!isProbing) {
+                            Icon(
+                                imageVector = Icons.Default.Schedule,
+                                contentDescription = "Schedule start time",
+                                tint = ObsidianColors.CellularCyan,
+                                modifier = Modifier
+                                    .size(20.dp)
+                                    .clickable {
+                                        haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                                        TimePickerDialog(
+                                            context,
+                                            { _, hour, minute ->
+                                                val pickedStart = hour * 60 + minute
+                                                val pickedEnd = (pickedStart + 6 * 60) % 1440
+                                                scheduleStartMinute = pickedStart
+                                                scheduleForLater = true
+                                                scope.launch {
+                                                    settingsRepository.setScheduleWindow(pickedStart, pickedEnd)
+                                                    settingsRepository.setScheduleEnabled(true)
+                                                    submitWithDuplicateCheck(queueOnly = true)
+                                                }
+                                            },
+                                            scheduleStartMinute / 60,
+                                            scheduleStartMinute % 60,
+                                            android.text.format.DateFormat.is24HourFormat(context)
+                                        ).show()
+                                    }
                             )
                         }
                         if (!fromInAppBrowser && (rawUrl.startsWith("http://", true) || rawUrl.startsWith("https://", true))) {
@@ -1031,138 +1141,14 @@ private fun CredStyleDownloadSheet(
                         }
                     }
 
-                    if (!fromInAppBrowser && !isProbing && streamViewerType != null) {
-                        Spacer(modifier = Modifier.height(10.dp))
-                        val playLabel = if (streamViewerType == ViewerType.AUDIO) {
-                            "PLAY AUDIO IN APP"
-                        } else {
-                            "PLAY VIDEO IN APP"
-                        }
-                        NeoPopButton(
-                            onClick = {
-                                if (isResolvingStreamUrl) return@NeoPopButton
-                                haptic.performHapticFeedback(HapticFeedbackType.LongPress)
-                                val displayTitle = resolveFinalFileName(fileName, socialInfo, selectedFormat)
-                                if (sourceType == DownloadSourceType.SOCIAL_MEDIA) {
-                                    isResolvingStreamUrl = true
-                                    val isAudio = streamViewerType == ViewerType.AUDIO
-                                    scope.launch {
-                                        val res = ytDlpExtractor.resolveDirectStreamUrl(
-                                            url = resolvedUrl,
-                                            isAudioOnly = isAudio,
-                                            cookiesHeader = cookies
-                                        )
-                                        isResolvingStreamUrl = false
-                                        res.onSuccess { streamUrl ->
-                                            FileViewerActivity.launchUri(
-                                                context = context,
-                                                uriString = streamUrl,
-                                                fileName = displayTitle,
-                                                forcedViewer = streamViewerType
-                                            )
-                                        }.onFailure { err ->
-                                            android.widget.Toast.makeText(
-                                                context,
-                                                "Stream failed: ${err.message ?: "Unavailable"}",
-                                                android.widget.Toast.LENGTH_SHORT
-                                            ).show()
-                                        }
-                                    }
-                                } else {
-                                    val streamHeaders = buildMap {
-                                        if (!cookies.isNullOrBlank()) put("Cookie", cookies)
-                                        if (!userAgent.isNullOrBlank()) put("User-Agent", userAgent)
-                                        val effRef = refererInput.trim()
-                                        if (effRef.isNotBlank()) put("Referer", effRef)
-                                    }
-                                    FileViewerActivity.launchUri(
-                                        context = context,
-                                        uriString = resolvedUrl,
-                                        fileName = displayTitle,
-                                        forcedViewer = streamViewerType,
-                                        httpHeaders = streamHeaders
-                                    )
-                                }
-                            },
-                            enabled = !isResolvingStreamUrl,
-                            faceColor = ObsidianColors.SubtleSurface,
-                            edgeColor = ObsidianColors.ElectricMint.copy(alpha = 0.55f),
-                            bottomEdgeColor = ObsidianColors.Background,
-                            height = 42.dp,
-                            modifier = Modifier.fillMaxWidth()
-                        ) {
-                            if (isResolvingStreamUrl) {
-                                CircularProgressIndicator(
-                                    color = ObsidianColors.ElectricMint,
-                                    strokeWidth = 2.dp,
-                                    modifier = Modifier.size(16.dp)
-                                )
-                                Spacer(modifier = Modifier.width(8.dp))
-                                Text(
-                                    text = "PREPARING STREAM...",
-                                    style = NeoPopTypography.LabelUppercase.copy(color = ObsidianColors.ElectricMint)
-                                )
-                            } else {
-                                Icon(
-                                    imageVector = Icons.Default.PlayArrow,
-                                    contentDescription = null,
-                                    tint = ObsidianColors.ElectricMint,
-                                    modifier = Modifier.size(18.dp)
-                                )
-                                Spacer(modifier = Modifier.width(6.dp))
-                                Text(
-                                    text = playLabel,
-                                    style = NeoPopTypography.LabelUppercase.copy(color = ObsidianColors.ElectricMint)
-                                )
-                            }
-                        }
-                    }
-
                     Spacer(modifier = Modifier.height(10.dp))
 
-                    val schedShape = RoundedCornerShape(8.dp)
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .clip(schedShape)
-                            .background(ObsidianColors.SubtleSurface, schedShape)
-                            .border(
-                                1.dp,
-                                if (scheduleForLater) ObsidianColors.CellularCyan.copy(alpha = 0.55f) else ObsidianColors.HairlineBorder,
-                                schedShape
-                            )
-                            .clickable { scheduleForLater = !scheduleForLater }
-                            .padding(horizontal = 10.dp, vertical = 7.dp),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        Row(verticalAlignment = Alignment.CenterVertically) {
-                            Icon(
-                                imageVector = Icons.Default.Schedule,
-                                contentDescription = null,
-                                tint = if (scheduleForLater) ObsidianColors.CellularCyan else ObsidianColors.MutedText,
-                                modifier = Modifier.size(15.dp)
-                            )
-                            Spacer(modifier = Modifier.width(6.dp))
-                            Text(
-                                text = "SCHEDULE FOR LATER ($scheduleWindowLabel)",
-                                style = NeoPopTypography.LabelUppercase.copy(
-                                    color = if (scheduleForLater) ObsidianColors.CellularCyan else ObsidianColors.OffWhite
-                                )
-                            )
-                        }
-                        NeoPopSwitch(
-                            checked = scheduleForLater,
-                            onCheckedChange = { scheduleForLater = it }
-                        )
-                    }
-
-                    Spacer(modifier = Modifier.height(10.dp))
-
-                    // Full-width Primary Swipe-to-Download
                     NeoPopSwipeToDownload(
-                        label = if (scheduleForLater) "SWIPE TO SCHEDULE" else "SWIPE TO DOWNLOAD",
-                        onConfirmed = { submitWithDuplicateCheck(queueOnly = false) },
+                        label = "SWIPE TO DOWNLOAD",
+                        onConfirmed = {
+                            scheduleForLater = false
+                            submitWithDuplicateCheck(queueOnly = false)
+                        },
                         modifier = Modifier.fillMaxWidth()
                     )
                 }

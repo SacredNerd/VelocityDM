@@ -577,6 +577,15 @@ class DownloadCoordinator @Inject constructor(
         downloadDao.upsert(entity)
         if (scheduledForLater) {
             DownloadScheduleManager.syncAlarm(context, settings)
+            if (settings.scheduleEnabled &&
+                DownloadScheduleHelper.isWithinWindow(
+                    DownloadScheduleHelper.currentMinuteOfDay(),
+                    settings.scheduleStartMinuteOfDay,
+                    settings.scheduleEndMinuteOfDay
+                )
+            ) {
+                DownloadForegroundService.start(context)
+            }
         }
         id
     }

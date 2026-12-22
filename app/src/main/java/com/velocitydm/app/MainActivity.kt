@@ -913,38 +913,28 @@ private fun DownloadsScreen(
                         downloads.any { it.status == DownloadStatus.PAUSED || it.status == DownloadStatus.ERROR }
                     }
                     if (pagerState.currentPage == 0 && hasPausable) {
-                        Box(
-                            modifier = Modifier
-                                .size(38.dp)
-                                .clip(RoundedCornerShape(10.dp))
-                                .background(ObsidianColors.ElevatedCard, RoundedCornerShape(10.dp))
-                                .border(1.dp, ObsidianColors.HairlineBorder, RoundedCornerShape(10.dp))
-                                .clickable(onClick = onPauseAll),
-                            contentAlignment = Alignment.Center
+                        IconButton(
+                            onClick = onPauseAll,
+                            modifier = Modifier.size(34.dp)
                         ) {
                             Icon(
                                 imageVector = Icons.Default.Pause,
                                 contentDescription = "Pause All",
                                 tint = ObsidianColors.NeoGold,
-                                modifier = Modifier.size(18.dp)
+                                modifier = Modifier.size(20.dp)
                             )
                         }
                     }
                     if (pagerState.currentPage == 0 && hasResumable) {
-                        Box(
-                            modifier = Modifier
-                                .size(38.dp)
-                                .clip(RoundedCornerShape(10.dp))
-                                .background(ObsidianColors.ElevatedCard, RoundedCornerShape(10.dp))
-                                .border(1.dp, ObsidianColors.HairlineBorder, RoundedCornerShape(10.dp))
-                                .clickable(onClick = onResumeAll),
-                            contentAlignment = Alignment.Center
+                        IconButton(
+                            onClick = onResumeAll,
+                            modifier = Modifier.size(34.dp)
                         ) {
                             Icon(
                                 imageVector = Icons.Default.PlayArrow,
                                 contentDescription = "Resume All",
                                 tint = ObsidianColors.ElectricMint,
-                                modifier = Modifier.size(18.dp)
+                                modifier = Modifier.size(20.dp)
                             )
                         }
                     }
