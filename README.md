@@ -31,9 +31,13 @@
 | :---: | :---: | :---: | :---: |
 | <img src="docs/screenshots/03-download-sheet-options.jpg" width="190" alt="Download Options"/> | <img src="docs/screenshots/05-browser-home.jpg" width="190" alt="Browser Home"/> | <img src="docs/screenshots/07-file-manager.jpg" width="190" alt="File Manager"/> | <img src="docs/screenshots/09-music-player.jpg" width="190" alt="Music Player"/> |
 
-| Metadata & Lyrics Editor | Settings & Control | Video Player | Video Track Menu |
+| Metadata & Lyrics Editor | Settings: Network & Queue | Settings: Storage & Trash | Settings: Browser & uBlock |
 | :---: | :---: | :---: | :---: |
-| <img src="docs/screenshots/11-music-metadata-editor.jpg" width="190" alt="Fix Metadata"/> | <img src="docs/screenshots/14-settings.jpg" width="190" alt="Settings"/> | <img src="docs/screenshots/12-video-player.jpg" width="260" alt="Video Player"/> | <img src="docs/screenshots/13-video-player-menu.jpg" width="260" alt="Video Track Menu"/> |
+| <img src="docs/screenshots/11-music-metadata-editor.jpg" width="190" alt="Fix Metadata"/> | <img src="docs/screenshots/14-settings-network-queue.jpg" width="190" alt="Settings Network & Queue"/> | <img src="docs/screenshots/15-settings-storage.jpg" width="190" alt="Settings Storage & Archives"/> | <img src="docs/screenshots/16-settings-browser-adblock.jpg" width="190" alt="Settings Browser & Ad Blocker"/> |
+
+| Video Player | Video Track Menu |
+| :---: | :---: |
+| <img src="docs/screenshots/12-video-player.jpg" width="320" alt="Video Player"/> | <img src="docs/screenshots/13-video-player-menu.jpg" width="320" alt="Video Track Menu"/> |
 
 </details>
 
