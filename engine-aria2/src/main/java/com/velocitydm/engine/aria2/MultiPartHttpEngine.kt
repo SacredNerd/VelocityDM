@@ -84,6 +84,8 @@ internal interface HttpEngineSettings {
 internal class SharedBandwidthLimiter {
     @Volatile
     private var limitBytesPerSec: Long = 0L
+
+    fun currentLimitBytesPerSec(): Long = limitBytesPerSec
     private val lock = Any()
     private var windowStartNs: Long = System.nanoTime()
     private var windowBytes: Long = 0L
@@ -133,6 +135,7 @@ internal interface HttpEngineNetwork {
     val wifiNetwork: Network?
     val cellularNetwork: Network?
     fun isCellularCapReached(): Boolean
+    fun isDefaultTransportCellular(): Boolean = false
     fun recordBytes(isCellular: Boolean, bytes: Long)
 }
 
@@ -191,6 +194,7 @@ class MultiPartHttpEngine internal constructor(
             override val wifiNetwork: Network? get() = networkMonitor.wifiNetwork
             override val cellularNetwork: Network? get() = networkMonitor.cellularNetwork
             override fun isCellularCapReached(): Boolean = networkMonitor.isCellularCapReached()
+            override fun isDefaultTransportCellular(): Boolean = networkMonitor.isDefaultTransportCellular()
             override fun recordBytes(isCellular: Boolean, bytes: Long) =
                 networkMonitor.recordBytes(isCellular, bytes)
         },
@@ -248,6 +252,7 @@ class MultiPartHttpEngine internal constructor(
 
     private class RangeIgnoredException(message: String) : IOException(message)
     private class RangeMismatchException(message: String) : IOException(message)
+    private class InterfaceSwitchIoException(val targetTag: Char, message: String) : IOException(message)
 
     private data class ContentRangeHeader(
         val start: Long,
@@ -262,11 +267,14 @@ class MultiPartHttpEngine internal constructor(
     )
 
     private val baseClient: OkHttpClient = OkHttpClient.Builder()
-        .connectTimeout(12, TimeUnit.SECONDS)
-        .readTimeout(20, TimeUnit.SECONDS)
+        .connectionPool(okhttp3.ConnectionPool(64, 2, TimeUnit.MINUTES))
+        .connectTimeout(10, TimeUnit.SECONDS)
+        .readTimeout(12, TimeUnit.SECONDS)
         .followRedirects(true)
         .followSslRedirects(true)
         .build()
+    private val boundSocketFactories = ConcurrentHashMap<Pair<Long, Int>, NetworkBoundSocketFactory>()
+    private val boundDnsResolvers = ConcurrentHashMap<Pair<Long, Int>, NetworkBoundDns>()
 
     data class ProbeResult(
         val resolvedUrl: String,
@@ -338,10 +346,14 @@ class MultiPartHttpEngine internal constructor(
         val stagingFile: File,
         val metaFile: File,
         initialParts: List<PartState>,
-        val cookieJar: SessionCookieJar
+        val cookieJar: SessionCookieJar,
+        maxWorkers: Int = initialParts.size.coerceIn(1, 16)
     ) {
-        val workerCount: Int = initialParts.size.coerceAtLeast(1)
+        val workerCount: Int = maxWorkers.coerceIn(1, 16)
         val parts = CopyOnWriteArrayList<PartState>(initialParts)
+        val pendingWorkQueue = java.util.concurrent.ConcurrentLinkedQueue<PartState>(
+            initialParts.filter { it.isUnbounded || it.remainingBytes() > 0L }
+        )
         val partsLock = Any()
         val metaLock = Any()
         @Volatile var fallbackSinglePart: PartState? = null
@@ -467,6 +479,20 @@ class MultiPartHttpEngine internal constructor(
             }
 
             val latestEntity = downloadDao.getById(entity.id) ?: entity
+            if (latestEntity.turboMerge &&
+                network.wifiNetwork != null &&
+                network.cellularNetwork == null &&
+                !network.isCellularCapReached()
+            ) {
+                val cellDeadline = System.currentTimeMillis() + 900L
+                while (network.cellularNetwork == null &&
+                    System.currentTimeMillis() < cellDeadline &&
+                    !cancelledIds.contains(entity.id) &&
+                    !pausedIds.contains(entity.id)
+                ) {
+                    delay(60L)
+                }
+            }
             val parts = if (probe.acceptsRanges && probe.totalBytes > 0L) {
                 buildFixedParts(
                     totalBytes = probe.totalBytes,
@@ -514,7 +540,8 @@ class MultiPartHttpEngine internal constructor(
                 stagingFile = stagingFile,
                 metaFile = metaFile,
                 initialParts = parts,
-                cookieJar = cookieJar
+                cookieJar = cookieJar,
+                maxWorkers = partCount
             )
 
             val persistedHeaders = buildMap {
@@ -727,6 +754,20 @@ class MultiPartHttpEngine internal constructor(
                         }
                         if (parts.isNotEmpty()) {
                             val latestEntity = downloadDao.getById(id) ?: return@withContext false
+                            if (latestEntity.turboMerge &&
+                                network.wifiNetwork != null &&
+                                network.cellularNetwork == null &&
+                                !network.isCellularCapReached()
+                            ) {
+                                val cellDeadline = System.currentTimeMillis() + 900L
+                                while (network.cellularNetwork == null &&
+                                    System.currentTimeMillis() < cellDeadline &&
+                                    !cancelledIds.contains(id) &&
+                                    !pausedIds.contains(id)
+                                ) {
+                                    delay(60L)
+                                }
+                            }
                             assignNetworkTags(parts, latestEntity.turboMerge)
 
                             val cookieJar = SessionCookieJar()
@@ -746,7 +787,8 @@ class MultiPartHttpEngine internal constructor(
                                 stagingFile = stagingFile,
                                 metaFile = metaFile,
                                 initialParts = parts,
-                                cookieJar = cookieJar
+                                cookieJar = cookieJar,
+                                maxWorkers = latestEntity.connections.coerceIn(1, 16)
                             )
 
                             stateMutexFor(session.id).withLock {
@@ -963,8 +1005,13 @@ class MultiPartHttpEngine internal constructor(
                 var lastTickMs = System.currentTimeMillis()
 
                 reporterJob = launch {
+                    var lastBytes = session.currentParts().sumOf { it.downloaded.get() }
+                    var lastTickMs = System.currentTimeMillis()
+                    var tickCount = 0
+
                     while (isActive) {
                         delay(PROGRESS_INTERVAL_MS)
+                        tickCount++
                         bandwidthLimiter.setLimitKbps(settings.globalSpeedLimitKbps())
                         val now = System.currentTimeMillis()
                         val partsSnapshot = session.currentParts()
@@ -979,7 +1026,9 @@ class MultiPartHttpEngine internal constructor(
                             if (!isActive || cancelledIds.contains(session.id) || pausedIds.contains(session.id)) {
                                 return@withLock
                             }
-                            persistMetadata(session)
+                            if (tickCount % 3 == 0) {
+                                persistMetadata(session)
+                            }
                             val latest = downloadDao.getById(session.id) ?: return@withLock
                             if (latest.status == DownloadStatus.ACTIVE) {
                                 downloadDao.upsert(
@@ -998,29 +1047,42 @@ class MultiPartHttpEngine internal constructor(
                     }
                 }
 
-                // Download all initial parts simultaneously, with dynamic work-stealing
-                // so fast interfaces (e.g. Wi-Fi) never stall waiting on slower ones.
+                // Dynamic work-stealing worker pool: workers pull small chunks from
+                // pendingWorkQueue on demand so fast interfaces (e.g. Cellular/Wi-Fi)
+                // automatically take more chunks instead of a static 50/50 split, then
+                // steal half of any remaining active chunk at the tail.
                 try {
                     coroutineScope {
-                        val initialParts = session.parts.toList()
-                        initialParts.map { initialPart ->
-                            val workerTag = initialPart.networkTag
+                        val effectiveWorkers = if (session.acceptsRanges) session.workerCount else 1
+                        (0 until effectiveWorkers).map { workerIdx ->
                             async(Dispatchers.IO) {
-                                var currentPart: PartState? = initialPart
-                                while (currentPart != null) {
+                                while (true) {
+                                    val wifi = network.wifiNetwork
+                                    val cell = if (network.isCellularCapReached()) null else network.cellularNetwork
+                                    val workerTag = when {
+                                        session.turboMerge && wifi != null && cell != null -> {
+                                            if (workerIdx % 2 == 0) 'W' else 'C'
+                                        }
+                                        wifi != null -> 'W'
+                                        cell != null -> 'C'
+                                        else -> 'D'
+                                    }
+                                    val nextPart = session.pendingWorkQueue.poll()?.also {
+                                        it.networkTag = workerTag
+                                    } ?: stealWorkChunk(session, workerTag) ?: break
                                     downloadPart(
                                         downloadId = session.id,
                                         url = session.url,
                                         fileName = session.fileName,
                                         headers = headers,
-                                        part = currentPart,
+                                        part = nextPart,
                                         totalParts = session.workerCount,
                                         sessionTotalBytes = session.totalBytes,
                                         channel = channel!!,
                                         acceptsRanges = session.acceptsRanges,
-                                        cookieJar = session.cookieJar
+                                        cookieJar = session.cookieJar,
+                                        workerSlot = workerIdx
                                     )
-                                    currentPart = stealWorkChunk(session, workerTag)
                                 }
                             }
                         }.awaitAll()
@@ -1139,7 +1201,7 @@ class MultiPartHttpEngine internal constructor(
                         downloadedBytes = finalTotal,
                         speedBytesPerSec = 0L,
                         connections = if (session.fallbackSinglePart != null) 1 else session.workerCount,
-                        partsProgress = activeParts.joinToString(",") { "${it.networkTag}:1.00" },
+                        partsProgress = formatCompletedPartsProgress(activeParts),
                         finalUri = exportedUri,
                         errorMessage = null
                     )
@@ -1208,7 +1270,8 @@ class MultiPartHttpEngine internal constructor(
         sessionTotalBytes: Long,
         channel: FileChannel,
         acceptsRanges: Boolean,
-        cookieJar: SessionCookieJar
+        cookieJar: SessionCookieJar,
+        workerSlot: Int = part.index.coerceAtLeast(0)
     ) {
         if (!part.isUnbounded && part.downloaded.get() >= part.length) return
 
@@ -1229,7 +1292,13 @@ class MultiPartHttpEngine internal constructor(
             val rangeStart = part.start + part.downloaded.get()
             if (acceptsRanges && !part.isUnbounded && rangeStart > part.end) return
 
-            val (client, activeTag) = clientForTag(part.networkTag, cookieJar)
+            val (client, activeTag) = clientForTag(
+                tag = part.networkTag,
+                cookieJar = cookieJar,
+                workerSlot = workerSlot,
+                attempt = attempt,
+                isSingleStream = totalParts <= 1
+            )
             part.networkTag = activeTag
 
             val reqBuilder = Request.Builder()
@@ -1295,6 +1364,8 @@ class MultiPartHttpEngine internal constructor(
 
                     val body = response.body ?: throw IOException("Empty body for part ${part.index}")
                     val stream = body.byteStream()
+                    var stallWindowStartMs = System.currentTimeMillis()
+                    var stallWindowBytes = 0L
                     while (true) {
                         currentCoroutineContext().ensureActive()
                         if (cancelledIds.contains(downloadId) || pausedIds.contains(downloadId)) {
@@ -1325,11 +1396,33 @@ class MultiPartHttpEngine internal constructor(
                                 }
                             }
                             if (toWrite <= 0) break
+                            val billedCellular = when (activeTag) {
+                                'C' -> true
+                                'W' -> false
+                                else -> network.isDefaultTransportCellular()
+                            }
                             network.recordBytes(
-                                isCellular = (activeTag == 'C'),
+                                isCellular = billedCellular,
                                 bytes = toWrite.toLong()
                             )
                             bandwidthLimiter.acquire(toWrite)
+                            if (totalParts > 1 && acceptsRanges && !part.isUnbounded) {
+                                stallWindowBytes += toWrite
+                                val nowMs = System.currentTimeMillis()
+                                val windowElapsed = nowMs - stallWindowStartMs
+                                if (windowElapsed >= 4_500L) {
+                                    val cap = bandwidthLimiter.currentLimitBytesPerSec()
+                                    val capAllowsWatchdog = cap <= 0L || cap >= (totalParts.toLong() * 32L * 1024L)
+                                    if (capAllowsWatchdog &&
+                                        stallWindowBytes < 24L * 1024L &&
+                                        part.remainingBytes() > 256L * 1024L
+                                    ) {
+                                        throw IOException("Stalled slow connection (${stallWindowBytes}B in ${windowElapsed}ms)")
+                                    }
+                                    stallWindowStartMs = nowMs
+                                    stallWindowBytes = 0L
+                                }
+                            }
                         }
                     }
                     if (!acceptsRanges && part.isUnbounded) {
@@ -1352,12 +1445,28 @@ class MultiPartHttpEngine internal constructor(
                 if (cancelledIds.contains(downloadId) || pausedIds.contains(downloadId)) {
                     throw CancellationException("Download paused or cancelled", e)
                 }
-                // Fail over quickly across interfaces or to unbound default system route (e.g. under VPN)
-                part.networkTag = when {
-                    attempt >= 2 -> 'U'
-                    activeTag == 'C' && network.wifiNetwork != null -> 'W'
-                    activeTag == 'W' && network.cellularNetwork != null && !network.isCellularCapReached() -> 'C'
-                    else -> 'U'
+                if (e is InterfaceSwitchIoException) {
+                    part.networkTag = e.targetTag
+                } else {
+                    val wifi = network.wifiNetwork
+                    val cell = if (network.isCellularCapReached()) null else network.cellularNetwork
+                    // Keep each interface resilient: retry transient blips once on the same link,
+                    // fail over to the peer link when available, and keep mobile-only on Cellular
+                    // instead of prematurely dropping to unbound default ('U').
+                    part.networkTag = when {
+                        wifi == null && cell != null -> if (attempt < 4) 'C' else 'U'
+                        wifi != null && cell == null -> if (attempt < 4) 'W' else 'U'
+                        wifi != null && cell != null -> when {
+                            attempt == 0 -> if (activeTag == 'C' || activeTag == 'W') activeTag else 'W'
+                            attempt in 1..3 -> when (activeTag) {
+                                'C' -> 'W'
+                                'W' -> 'C'
+                                else -> 'W'
+                            }
+                            else -> 'U'
+                        }
+                        else -> 'U'
+                    }
                 }
                 lastError = e
             } finally {
@@ -1365,7 +1474,7 @@ class MultiPartHttpEngine internal constructor(
                 unregisterCall(downloadId, call)
             }
 
-            val backoffMs = (500L shl attempt.coerceAtMost(4))
+            val backoffMs = (250L shl attempt.coerceAtMost(4))
             delay(backoffMs)
         }
 
@@ -1423,8 +1532,7 @@ class MultiPartHttpEngine internal constructor(
             activeTag == 'C' &&
             network.wifiNetwork != null
         ) {
-            part.networkTag = 'W'
-            throw IOException("Token IP mismatch ($code) on cellular; retrying on Wi-Fi")
+            throw InterfaceSwitchIoException('W', "Token IP mismatch ($code) on cellular; retrying on Wi-Fi")
         }
         if ((code == 403 || code == 429 || code == 503) && attempt < 3) {
             throw IOException("HTTP $code for part ${part.index}")
@@ -1689,7 +1797,13 @@ class MultiPartHttpEngine internal constructor(
         }
     }
 
-    private fun clientForTag(tag: Char, cookieJar: SessionCookieJar): Pair<OkHttpClient, Char> {
+    private fun clientForTag(
+        tag: Char,
+        cookieJar: SessionCookieJar,
+        workerSlot: Int,
+        attempt: Int,
+        isSingleStream: Boolean
+    ): Pair<OkHttpClient, Char> {
         val wifi = network.wifiNetwork
         val cell = if (network.isCellularCapReached()) null else network.cellularNetwork
 
@@ -1713,26 +1827,111 @@ class MultiPartHttpEngine internal constructor(
         }
 
         val builder = baseClient.newBuilder().cookieJar(cookieJar)
+        if (isSingleStream) {
+            builder.readTimeout(20, TimeUnit.SECONDS)
+        }
         if (targetNetwork != null) {
+            val handle = targetNetwork.networkHandle
+            // Isolate socket identity per workerSlot so OkHttp never coalesces parallel workers onto
+            // a single HTTP/2 TCP connection, and use uncached identities on retries for a fresh socket.
+            val sf: NetworkBoundSocketFactory
+            val dns: NetworkBoundDns
+            if (attempt == 0) {
+                val key = handle to workerSlot
+                if (boundSocketFactories.size > 128) boundSocketFactories.clear()
+                if (boundDnsResolvers.size > 128) boundDnsResolvers.clear()
+                sf = boundSocketFactories.getOrPut(key) { NetworkBoundSocketFactory(targetNetwork, workerSlot) }
+                dns = boundDnsResolvers.getOrPut(key) { NetworkBoundDns(targetNetwork, workerSlot) }
+            } else {
+                val retrySlot = workerSlot + (attempt * 64)
+                sf = NetworkBoundSocketFactory(targetNetwork, retrySlot)
+                dns = NetworkBoundDns(targetNetwork, retrySlot)
+            }
             builder
-                .socketFactory(NetworkBoundSocketFactory(targetNetwork))
-                .dns(NetworkBoundDns(targetNetwork))
+                .socketFactory(sf)
+                .dns(dns)
+        } else if (attempt > 0) {
+            builder.dns(object : Dns {
+                override fun lookup(hostname: String): List<InetAddress> = Dns.SYSTEM.lookup(hostname)
+            })
         }
 
         return builder.build() to resolvedTag
     }
 
     private fun formatPartsProgress(parts: List<PartState>): String {
-        return parts.joinToString(",") { part ->
-            val ratio = if (part.length > 0L) {
-                (part.downloaded.get().toDouble() / part.length.toDouble()).coerceIn(0.0, 1.0)
-            } else if (part.downloaded.get() > 0L) {
-                0.5
+        if (parts.isEmpty()) return ""
+        val ordered = parts.sortedBy { it.start }
+        if (ordered.size <= 16) {
+            return ordered.joinToString(",") { part ->
+                val ratio = if (part.length > 0L) {
+                    (part.downloaded.get().toDouble() / part.length.toDouble()).coerceIn(0.0, 1.0)
+                } else if (part.downloaded.get() > 0L) {
+                    0.5
+                } else {
+                    0.0
+                }
+                "${displayTagForProgress(part.networkTag)}:${String.format(Locale.US, "%.2f", ratio)}"
+            }
+        }
+        return coalescePartsForProgress(ordered, maxBuckets = 16, forceComplete = false)
+    }
+
+    private fun formatCompletedPartsProgress(parts: List<PartState>): String {
+        if (parts.isEmpty()) return ""
+        val ordered = parts.sortedBy { it.start }
+        if (ordered.size <= 16) {
+            return ordered.joinToString(",") { "${displayTagForProgress(it.networkTag)}:1.00" }
+        }
+        return coalescePartsForProgress(ordered, maxBuckets = 16, forceComplete = true)
+    }
+
+    private fun displayTagForProgress(tag: Char): Char {
+        return if (tag == 'D' && network.isDefaultTransportCellular()) 'C' else tag
+    }
+
+    private fun coalescePartsForProgress(
+        ordered: List<PartState>,
+        maxBuckets: Int,
+        forceComplete: Boolean
+    ): String {
+        val bucketCount = minOf(maxBuckets.coerceAtLeast(1), ordered.size)
+        val out = ArrayList<String>(bucketCount)
+        for (b in 0 until bucketCount) {
+            val startIdx = (b * ordered.size) / bucketCount
+            val endIdx = ((b + 1) * ordered.size) / bucketCount
+            val group = ordered.subList(startIdx, endIdx)
+            var lenSum = 0L
+            var dlSum = 0L
+            var cellWeight = 0L
+            var wifiWeight = 0L
+            for (p in group) {
+                val len = if (p.length > 0L) p.length else 1L
+                val dl = p.downloaded.get().coerceAtLeast(0L)
+                lenSum += len
+                dlSum += minOf(dl, len)
+                val w = if (dl > 0L) dl else len
+                when (displayTagForProgress(p.networkTag)) {
+                    'C' -> cellWeight += w
+                    'W' -> wifiWeight += w
+                }
+            }
+            val ratio = if (forceComplete) {
+                1.0
+            } else if (lenSum > 0L) {
+                (dlSum.toDouble() / lenSum.toDouble()).coerceIn(0.0, 1.0)
             } else {
                 0.0
             }
-            "${part.networkTag}:${String.format(Locale.US, "%.2f", ratio)}"
+            val tag = when {
+                cellWeight > wifiWeight -> 'C'
+                wifiWeight > 0L -> 'W'
+                cellWeight > 0L -> 'C'
+                else -> displayTagForProgress(group.first().networkTag)
+            }
+            out.add("$tag:${String.format(Locale.US, "%.2f", ratio)}")
         }
+        return out.joinToString(",")
     }
 
     private fun persistMetadata(session: DownloadSession) {
@@ -1961,13 +2160,32 @@ class MultiPartHttpEngine internal constructor(
         }
     }
 
-    private class NetworkBoundDns(private val network: Network) : Dns {
+    private class NetworkBoundDns(
+        private val network: Network,
+        private val slot: Int
+    ) : Dns {
+        private val handle: Long = network.networkHandle
+
         override fun lookup(hostname: String): List<InetAddress> {
             return network.getAllByName(hostname).toList()
         }
+
+        override fun equals(other: Any?): Boolean =
+            other is NetworkBoundDns && handle == other.handle && slot == other.slot
+
+        override fun hashCode(): Int = 31 * handle.hashCode() + slot
     }
 
-    private class NetworkBoundSocketFactory(private val network: Network) : SocketFactory() {
+    private class NetworkBoundSocketFactory(
+        private val network: Network,
+        private val slot: Int
+    ) : SocketFactory() {
+        private val handle: Long = network.networkHandle
+
+        override fun equals(other: Any?): Boolean =
+            other is NetworkBoundSocketFactory && handle == other.handle && slot == other.slot
+
+        override fun hashCode(): Int = 31 * handle.hashCode() + slot
         override fun createSocket(): Socket {
             return Socket().apply { network.bindSocket(this) }
         }

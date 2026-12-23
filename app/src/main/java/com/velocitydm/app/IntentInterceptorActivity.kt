@@ -92,10 +92,8 @@ import com.velocitydm.core.ui.util.Formatters
 import com.velocitydm.engine.aria2.DownloadCoordinator
 import com.velocitydm.engine.aria2.DownloadForegroundService
 import com.velocitydm.engine.aria2.DownloadScheduleManager
+import com.velocitydm.engine.aria2.HlsStreamDownloader
 import com.velocitydm.engine.aria2.TorrentFileInfo
-import com.velocitydm.engine.ytdlp.MediaFormatOption
-import com.velocitydm.engine.ytdlp.SocialMediaInfo
-import com.velocitydm.engine.ytdlp.YtDlpExtractor
 import com.velocitydm.feature.filemanager.data.FileTypeClassifier
 import com.velocitydm.feature.filemanager.model.FileCategory
 import com.velocitydm.feature.filemanager.model.ViewerType
@@ -145,7 +143,7 @@ class IntentInterceptorActivity : ComponentActivity() {
     }
 
     @Inject lateinit var urlProbeHelper: UrlProbeHelper
-    @Inject lateinit var ytDlpExtractor: YtDlpExtractor
+    @Inject lateinit var hlsStreamDownloader: HlsStreamDownloader
     @Inject lateinit var downloadCoordinator: DownloadCoordinator
     @Inject lateinit var settingsRepository: SettingsRepository
     @Inject lateinit var downloadDao: DownloadDao
@@ -202,18 +200,15 @@ class IntentInterceptorActivity : ComponentActivity() {
                             preselectedFormatId = preselectedFormatId,
                             urlProbeHelper = urlProbeHelper,
                             downloadCoordinator = downloadCoordinator,
-                            ytDlpExtractor = ytDlpExtractor,
                             settingsRepository = settingsRepository,
                             downloadDao = downloadDao,
                             storageExporter = storageExporter,
-                            onStartDownload = { resolvedUrl, fileName, totalBytes, sourceType, socialInfo, selectedFormat, turboMerge, effectiveReferer, customConnections, customSafTreeUri, selectedFileIndices, btSequential, queueOnly, scheduledForLater ->
+                            onStartDownload = { resolvedUrl, fileName, totalBytes, sourceType, turboMerge, effectiveReferer, customConnections, customSafTreeUri, selectedFileIndices, btSequential, queueOnly, scheduledForLater ->
                                 enqueueAndFinish(
                                     resolvedUrl = resolvedUrl,
                                     fileName = fileName,
                                     totalBytes = totalBytes,
                                     sourceType = sourceType,
-                                    socialInfo = socialInfo,
-                                    selectedFormat = selectedFormat,
                                     turboMerge = turboMerge,
                                     cookies = cookies,
                                     userAgent = userAgent,
@@ -254,8 +249,6 @@ class IntentInterceptorActivity : ComponentActivity() {
         fileName: String,
         totalBytes: Long,
         sourceType: DownloadSourceType,
-        socialInfo: SocialMediaInfo?,
-        selectedFormat: MediaFormatOption?,
         turboMerge: Boolean,
         cookies: String?,
         userAgent: String?,
@@ -287,69 +280,37 @@ class IntentInterceptorActivity : ComponentActivity() {
                 }
             }
         }
-        if (socialInfo != null && selectedFormat != null) {
-            if (queueOnly || scheduledForLater) {
-                CoroutineScope(Dispatchers.IO).launch {
-                    try {
-                        ytDlpExtractor.enqueueQueuedSocial(
-                            info = socialInfo,
-                            selectedFormat = selectedFormat,
-                            customFileName = safeFileName,
-                            cookiesHeader = cookies,
-                            turboMerge = turboMerge,
-                            customSafTreeUri = customSafTreeUri,
-                            scheduledForLater = scheduledForLater
-                        )
-                    } catch (ce: CancellationException) {
-                        throw ce
-                    } catch (_: Throwable) {
-                    }
-                }
-            } else {
-                ytDlpExtractor.enqueueDownload(
-                    info = socialInfo,
-                    selectedFormat = selectedFormat,
-                    customFileName = safeFileName,
-                    cookiesHeader = cookies,
-                    turboMerge = turboMerge,
-                    customSafTreeUri = customSafTreeUri
-                )
+        val headers = buildMap {
+            if (!cookies.isNullOrBlank()) put("Cookie", cookies)
+            if (!userAgent.isNullOrBlank()) put("User-Agent", userAgent)
+            if (!referer.isNullOrBlank()) put("Referer", referer)
+            if (!selectedFileIndices.isNullOrBlank()) {
+                put(DownloadCoordinator.INTERNAL_SELECT_FILE_KEY, selectedFileIndices)
             }
+            if (sourceType == DownloadSourceType.TORRENT) {
+                put(DownloadCoordinator.INTERNAL_TORRENT_SEQUENTIAL_KEY, btSequential.toString())
+            }
+        }
+        val isHls = resolvedUrl.substringBefore('#').substringBefore('?').lowercase().endsWith(".m3u8")
+        if (isHls && !queueOnly && !scheduledForLater) {
+            hlsStreamDownloader.enqueueStreamDownload(
+                streamUrl = resolvedUrl,
+                customFileName = safeFileName,
+                headers = headers,
+                turboMerge = turboMerge,
+                customSafTreeUri = customSafTreeUri
+            )
             finish()
-        } else {
-            val headers = buildMap {
-                if (!cookies.isNullOrBlank()) put("Cookie", cookies)
-                if (!userAgent.isNullOrBlank()) put("User-Agent", userAgent)
-                if (!referer.isNullOrBlank()) put("Referer", referer)
-                if (!selectedFileIndices.isNullOrBlank()) {
-                    put(DownloadCoordinator.INTERNAL_SELECT_FILE_KEY, selectedFileIndices)
-                }
-                if (sourceType == DownloadSourceType.TORRENT) {
-                    put(DownloadCoordinator.INTERNAL_TORRENT_SEQUENTIAL_KEY, btSequential.toString())
-                }
-            }
-            val isHlsOrDash = resolvedUrl.substringBefore('#').substringBefore('?').lowercase().let {
-                it.endsWith(".m3u8") || it.endsWith(".mpd")
-            }
-            if (isHlsOrDash && !queueOnly && !scheduledForLater) {
-                ytDlpExtractor.enqueueStreamUrlDownload(
-                    streamUrl = resolvedUrl,
-                    customFileName = safeFileName,
-                    headers = headers,
-                    turboMerge = turboMerge,
-                    customSafTreeUri = customSafTreeUri
-                )
-                finish()
-                return
-            }
-            CoroutineScope(Dispatchers.IO).launch {
+            return
+        }
+        CoroutineScope(Dispatchers.IO).launch {
                 try {
                     if (queueOnly || scheduledForLater) {
                         downloadCoordinator.enqueueQueuedDownload(
                             url = resolvedUrl,
                             fileName = safeFileName,
                             totalBytes = totalBytes,
-                            sourceType = if (isHlsOrDash) DownloadSourceType.SOCIAL_MEDIA else sourceType,
+                            sourceType = if (isHls) DownloadSourceType.SOCIAL_MEDIA else sourceType,
                             headers = headers,
                             turboMerge = turboMerge,
                             maxConnections = customConnections,
@@ -375,7 +336,6 @@ class IntentInterceptorActivity : ComponentActivity() {
             }
             finish()
         }
-    }
 
     private fun handleLocalUriAndFinishIfNeeded(intent: Intent?): Boolean {
         if (intent?.action != Intent.ACTION_VIEW) return false
@@ -434,7 +394,6 @@ private fun CredStyleDownloadSheet(
     preselectedFormatId: String?,
     urlProbeHelper: UrlProbeHelper,
     downloadCoordinator: DownloadCoordinator,
-    ytDlpExtractor: YtDlpExtractor,
     settingsRepository: SettingsRepository,
     downloadDao: DownloadDao,
     storageExporter: StorageExporter,
@@ -443,8 +402,6 @@ private fun CredStyleDownloadSheet(
         fileName: String,
         totalBytes: Long,
         sourceType: DownloadSourceType,
-        socialInfo: SocialMediaInfo?,
-        selectedFormat: MediaFormatOption?,
         turboMerge: Boolean,
         effectiveReferer: String?,
         customConnections: Int,
@@ -467,15 +424,12 @@ private fun CredStyleDownloadSheet(
     val scope = rememberCoroutineScope()
 
     var isProbing by remember { mutableStateOf(true) }
-    var isRefiningFormats by remember { mutableStateOf(false) }
     var fileNameEdited by remember { mutableStateOf(false) }
     var fileName by remember { mutableStateOf(suggestedName ?: "Probing...") }
     var resolvedUrl by remember { mutableStateOf(rawUrl) }
     var totalBytes by remember { mutableStateOf(0L) }
     var sourceBadge by remember { mutableStateOf<String?>(null) }
     var sourceType by remember { mutableStateOf(DownloadSourceType.HTTP) }
-    var socialInfo by remember { mutableStateOf<SocialMediaInfo?>(null) }
-    var selectedFormat by remember { mutableStateOf<MediaFormatOption?>(null) }
     var turboMerge by remember { mutableStateOf(true) }
     var selectedSafUri by remember { mutableStateOf<String?>(null) }
     var maxConnections by remember { mutableStateOf(16) }
@@ -494,11 +448,8 @@ private fun CredStyleDownloadSheet(
     var scheduleForLater by remember { mutableStateOf(false) }
     var scheduleStartMinute by remember { mutableIntStateOf(0) }
 
-    val streamViewerType = remember(sourceType, resolvedUrl, fileName, probedMimeType, selectedFormat) {
+    val streamViewerType = remember(sourceType, resolvedUrl, fileName, probedMimeType) {
         when (sourceType) {
-            DownloadSourceType.SOCIAL_MEDIA -> {
-                if (selectedFormat?.isAudioOnly == true) ViewerType.AUDIO else ViewerType.VIDEO
-            }
             DownloadSourceType.HTTP, DownloadSourceType.BROWSER -> {
                 detectStreamableViewerType(
                     url = resolvedUrl,
@@ -546,8 +497,7 @@ private fun CredStyleDownloadSheet(
         isCheckingDuplicate = true
         scope.launch {
             try {
-                val checkName = resolveFinalFileName(safeBaseName, socialInfo, selectedFormat)
-                val existing = downloadDao.findByFileName(checkName)
+                val existing = downloadDao.findByFileName(safeBaseName)
                 if (existing != null) {
                     duplicatePrompt = DuplicatePromptState(
                         existing = existing,
@@ -560,8 +510,6 @@ private fun CredStyleDownloadSheet(
                         safeBaseName,
                         totalBytes,
                         sourceType,
-                        socialInfo,
-                        selectedFormat,
                         turboMerge,
                         refererInput.trim().takeIf { it.isNotBlank() },
                         maxConnections,
@@ -634,45 +582,6 @@ private fun CredStyleDownloadSheet(
                     totalBytes = probeResult.totalBytes
                 }
             }
-        } else if (urlProbeHelper.isSocialMediaUrl(rawUrl)) {
-            sourceType = DownloadSourceType.SOCIAL_MEDIA
-            val instant = ytDlpExtractor.fallbackSocialInfo(rawUrl, null)
-            socialInfo = instant
-            if (!fileNameEdited) {
-                fileName = suggestedName?.takeIf { it.isNotBlank() } ?: instant.title
-            }
-            sourceBadge = "${instant.extractor.uppercase()} • YT-DLP"
-            selectedFormat = instant.formats.firstOrNull { it.id == preselectedFormatId }
-                ?: instant.formats.firstOrNull()
-            isProbing = false
-            isRefiningFormats = true
-
-            val oEmbedDeferred = async { ytDlpExtractor.fastOEmbedProbe(rawUrl) }
-            val fullProbeDeferred = async { ytDlpExtractor.probeUrl(rawUrl, cookies) }
-
-            val oEmbed = oEmbedDeferred.await()
-            if (oEmbed != null) {
-                val currentSelectionId = selectedFormat?.id ?: preselectedFormatId
-                socialInfo = oEmbed
-                if (!fileNameEdited) {
-                    fileName = oEmbed.title
-                }
-                sourceBadge = "${oEmbed.extractor.uppercase()} • YT-DLP"
-                selectedFormat = oEmbed.formats.firstOrNull { it.id == currentSelectionId }
-                    ?: oEmbed.formats.firstOrNull()
-            }
-
-            fullProbeDeferred.await().onSuccess { info ->
-                val currentSelectionId = selectedFormat?.id ?: preselectedFormatId
-                socialInfo = info
-                if (!fileNameEdited) {
-                    fileName = info.title
-                }
-                sourceBadge = "${info.extractor.uppercase()} • YT-DLP"
-                selectedFormat = info.formats.firstOrNull { it.id == currentSelectionId }
-                    ?: info.formats.firstOrNull()
-            }
-            isRefiningFormats = false
         } else {
             val probe = probeDirect(refererInput.takeIf { it.isNotBlank() })
             val isHtmlResponse = probe.mimeType?.contains("text/html", ignoreCase = true) == true ||
@@ -736,7 +645,7 @@ private fun CredStyleDownloadSheet(
                         if (!badgeText.isNullOrBlank()) {
                             NeoPopBadge(
                                 text = badgeText,
-                                accentColor = if (socialInfo != null) ObsidianColors.NeoGold else ObsidianColors.ElectricMint
+                                accentColor = ObsidianColors.ElectricMint
                             )
                         } else {
                             Text(
@@ -765,62 +674,23 @@ private fun CredStyleDownloadSheet(
                                 accentColor = ObsidianColors.CoralRed
                             )
                         }
-                        if (!isProbing && isRefiningFormats) {
-                            NeoPopBadge(
-                                text = "UPDATING FORMATS...",
-                                accentColor = ObsidianColors.CellularCyan
-                            )
-                        } else if (!isProbing && !socialInfo?.probeWarning.isNullOrBlank()) {
-                            NeoPopBadge(
-                                text = "FALLBACK PRESETS",
-                                accentColor = ObsidianColors.NeoGold
-                            )
-                        }
                     }
                     fun launchStreamPreview() {
                         if (isResolvingStreamUrl || streamViewerType == null) return
                         haptic.performHapticFeedback(HapticFeedbackType.LongPress)
-                        val displayTitle = resolveFinalFileName(fileName, socialInfo, selectedFormat)
-                        if (sourceType == DownloadSourceType.SOCIAL_MEDIA) {
-                            isResolvingStreamUrl = true
-                            val isAudio = streamViewerType == ViewerType.AUDIO
-                            scope.launch {
-                                val res = ytDlpExtractor.resolveDirectStreamUrl(
-                                    url = resolvedUrl,
-                                    isAudioOnly = isAudio,
-                                    cookiesHeader = cookies
-                                )
-                                isResolvingStreamUrl = false
-                                res.onSuccess { streamUrl ->
-                                    FileViewerActivity.launchUri(
-                                        context = context,
-                                        uriString = streamUrl,
-                                        fileName = displayTitle,
-                                        forcedViewer = streamViewerType
-                                    )
-                                }.onFailure { err ->
-                                    android.widget.Toast.makeText(
-                                        context,
-                                        "Stream failed: ${err.message ?: "Unavailable"}",
-                                        android.widget.Toast.LENGTH_SHORT
-                                    ).show()
-                                }
-                            }
-                        } else {
-                            val streamHeaders = buildMap {
-                                if (!cookies.isNullOrBlank()) put("Cookie", cookies)
-                                if (!userAgent.isNullOrBlank()) put("User-Agent", userAgent)
-                                val effRef = refererInput.trim()
-                                if (effRef.isNotBlank()) put("Referer", effRef)
-                            }
-                            FileViewerActivity.launchUri(
-                                context = context,
-                                uriString = resolvedUrl,
-                                fileName = displayTitle,
-                                forcedViewer = streamViewerType,
-                                httpHeaders = streamHeaders
-                            )
+                        val streamHeaders = buildMap {
+                            if (!cookies.isNullOrBlank()) put("Cookie", cookies)
+                            if (!userAgent.isNullOrBlank()) put("User-Agent", userAgent)
+                            val effRef = refererInput.trim()
+                            if (effRef.isNotBlank()) put("Referer", effRef)
                         }
+                        FileViewerActivity.launchUri(
+                            context = context,
+                            uriString = resolvedUrl,
+                            fileName = fileName,
+                            forcedViewer = streamViewerType,
+                            httpHeaders = streamHeaders
+                        )
                     }
 
                     Row(
@@ -928,20 +798,6 @@ private fun CredStyleDownloadSheet(
                         modifier = Modifier.fillMaxWidth(),
                         verticalAlignment = Alignment.CenterVertically
                     ) {
-                        if (!socialInfo?.thumbnailUrl.isNullOrBlank()) {
-                            val thumbShape = RoundedCornerShape(8.dp)
-                            AsyncImage(
-                                model = socialInfo?.thumbnailUrl,
-                                contentDescription = "Thumbnail",
-                                contentScale = ContentScale.Crop,
-                                modifier = Modifier
-                                    .size(48.dp)
-                                    .clip(thumbShape)
-                                    .border(1.dp, ObsidianColors.HairlineBorder, thumbShape)
-                            )
-                            Spacer(modifier = Modifier.width(10.dp))
-                        }
-
                         Column(modifier = Modifier.weight(1f)) {
                             Text(
                                 text = "FILE NAME",
@@ -972,49 +828,6 @@ private fun CredStyleDownloadSheet(
                         }
                     }
 
-                    // Format Selector for Social Media (kept accessible above collapsed options)
-                    val formats = socialInfo?.formats.orEmpty()
-                    if (formats.isNotEmpty()) {
-                        Spacer(modifier = Modifier.height(10.dp))
-                        val formatChipShape = RoundedCornerShape(8.dp)
-                        Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .horizontalScroll(rememberScrollState()),
-                            horizontalArrangement = Arrangement.spacedBy(6.dp)
-                        ) {
-                            formats.forEach { option ->
-                                val isSelected = option.id == selectedFormat?.id
-                                Box(
-                                    modifier = Modifier
-                                        .clip(formatChipShape)
-                                        .background(
-                                            if (isSelected) ObsidianColors.ElectricMint
-                                            else ObsidianColors.SubtleSurface,
-                                            formatChipShape
-                                        )
-                                        .border(
-                                            1.dp,
-                                            if (isSelected) ObsidianColors.PureWhite else ObsidianColors.HairlineBorder,
-                                            formatChipShape
-                                        )
-                                        .clickable {
-                                            haptic.performHapticFeedback(HapticFeedbackType.LongPress)
-                                            selectedFormat = option
-                                        }
-                                        .padding(horizontal = 10.dp, vertical = 6.dp)
-                                ) {
-                                    Text(
-                                        text = option.label,
-                                        style = NeoPopTypography.LabelUppercase.copy(
-                                            color = if (isSelected) ObsidianColors.Background else ObsidianColors.OffWhite
-                                        )
-                                    )
-                                }
-                            }
-                        }
-                    }
-
                     Spacer(modifier = Modifier.height(10.dp))
 
                     // Collapsible Options Summary Bar (Folder, Turbo, Connections, Torrent Files, Add to Queue)
@@ -1022,7 +835,7 @@ private fun CredStyleDownloadSheet(
                         savePathLabel = savePathLabel,
                         turboMerge = turboMerge,
                         sourceType = sourceType,
-                        isSocial = socialInfo != null,
+                        isSocial = false,
                         maxConnections = maxConnections,
                         torrentFiles = torrentFiles,
                         selectedTorrentCount = selectedTorrentIndices.size,
@@ -1101,7 +914,7 @@ private fun CredStyleDownloadSheet(
                                 },
                                 turboMerge = turboMerge,
                                 onTurboMergeChange = { turboMerge = it },
-                                isSocial = socialInfo != null,
+                                isSocial = false,
                                 sourceType = sourceType,
                                 maxConnections = maxConnections,
                                 onDecrementConnections = {
@@ -1190,8 +1003,6 @@ private fun CredStyleDownloadSheet(
                     safeRename,
                     totalBytes,
                     sourceType,
-                    socialInfo,
-                    selectedFormat,
                     turboMerge,
                     refererInput.trim().takeIf { it.isNotBlank() },
                     maxConnections,
@@ -1646,20 +1457,6 @@ private fun TorrentFilesSection(
             }
         }
     }
-}
-
-internal fun resolveFinalFileName(
-    baseName: String,
-    socialInfo: SocialMediaInfo?,
-    selectedFormat: MediaFormatOption?
-): String {
-    if (socialInfo == null || selectedFormat == null) return baseName
-    val ext = when (selectedFormat.id) {
-        "mp3" -> ".mp3"
-        "m4a" -> ".m4a"
-        else -> ".mp4"
-    }
-    return if (baseName.endsWith(ext, ignoreCase = true)) baseName else "$baseName$ext"
 }
 
 internal fun suggestRenamedFileName(name: String): String {

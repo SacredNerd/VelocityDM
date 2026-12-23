@@ -23,6 +23,8 @@ import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
+import com.velocitydm.app.ads.MinimalNativeAdStrip
+import com.velocitydm.core.storage.export.SafDocumentUtils
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.animateContentSize
@@ -345,7 +347,6 @@ private fun VelocityAppShell(
     val downloads by viewModel.downloads.collectAsStateWithLifecycle()
     val settings by viewModel.settings.collectAsStateWithLifecycle()
     val netSnapshot by viewModel.netMergeSnapshot.collectAsStateWithLifecycle()
-    val ytDlpStatus by viewModel.ytDlpStatus.collectAsStateWithLifecycle()
     val isFilterUpdating by viewModel.isFilterUpdating.collectAsStateWithLifecycle()
     val filterStatusText by viewModel.filterStatusText.collectAsStateWithLifecycle()
     val zipPasswordPrompt by viewModel.zipPasswordPrompt.collectAsStateWithLifecycle()
@@ -362,6 +363,7 @@ private fun VelocityAppShell(
         mutableStateOf(BatteryOptimizationHelper.isIgnoringBatteryOptimizations(context))
     }
     var currentDownloadsPage by remember { mutableIntStateOf(0) }
+    var isDownloadAdVisible by remember { mutableStateOf(false) }
     val uiScope = rememberCoroutineScope()
 
     DisposableEffect(lifecycleOwner) {
@@ -473,7 +475,7 @@ private fun VelocityAppShell(
                         selectedTab = NavTab.CONTROL
                     },
                     onBatchDownload = viewModel::enqueueBatchFromBrowser,
-                    onResolvePageMedia = viewModel::resolveSocialMediaFormats,
+                    onResolvePageMedia = null,
                     externalUrlToOpen = requestedBrowserUrl,
                     onConsumeExternalUrl = onConsumeRequestedBrowserUrl,
                     onCaptureDownload = { capture ->
@@ -538,7 +540,8 @@ private fun VelocityAppShell(
                         },
                         onLoadTorrentFiles = viewModel::getTorrentFiles,
                         onUpdateTorrentFiles = viewModel::updateTorrentSelectedFiles,
-                        onToggleTorrentSequential = viewModel::toggleTorrentSequential
+                        onToggleTorrentSequential = viewModel::toggleTorrentSequential,
+                        onAdVisibilityChanged = { isDownloadAdVisible = it }
                     )
                 }
             }
@@ -563,7 +566,6 @@ private fun VelocityAppShell(
                     ControlScreen(
                         snapshot = netSnapshot,
                         settings = settings,
-                        ytDlpStatus = ytDlpStatus,
                         isFilterUpdating = isFilterUpdating,
                         filterStatusText = filterStatusText,
                         onBack = { selectedTab = settingsReturnTab },
@@ -609,7 +611,6 @@ private fun VelocityAppShell(
                         onToggleAutoSortByCategory = viewModel::setAutoSortByCategory,
                         onToggleDeleteFileFromStorageOnRemove = viewModel::setDeleteFileFromStorageOnRemove,
                         onDownloadsViewModeChange = viewModel::setDownloadsViewMode,
-                        onUpdateYtDlp = viewModel::updateYtDlp,
                         batteryOptGranted = batteryOptGranted,
                         onRequestBatteryOptimization = {
                             BatteryOptimizationHelper.launchBatteryOptimizationRequest(context)
@@ -618,7 +619,8 @@ private fun VelocityAppShell(
                         onRefreshTrash = viewModel::refreshTrashEntries,
                         onRestoreTrash = viewModel::restoreTrashEntry,
                         onDeleteTrashForever = viewModel::deleteTrashPermanently,
-                        onEmptyTrash = viewModel::emptyTrash
+                        onEmptyTrash = viewModel::emptyTrash,
+                        onToggleAds = viewModel::setAdsEnabled
                     )
                 }
             }
@@ -626,6 +628,10 @@ private fun VelocityAppShell(
             // Bottom-right Action Buttons on Downloads screen: Browser (left) + '+' Add URL (right)
             val showFloatingActions = selectedTab == NavTab.DOWNLOADS &&
                 !(settings.downloadsViewMode == DownloadsViewMode.FILE_MANAGER && currentDownloadsPage == 1)
+            val fabBottomPadding by animateDpAsState(
+                targetValue = if (currentDownloadsPage == 0 && settings.adsEnabled && isDownloadAdVisible) 76.dp else 12.dp,
+                label = "fab_bottom_padding"
+            )
             val actionShape = RoundedCornerShape(18.dp)
             androidx.compose.animation.AnimatedVisibility(
                 visible = showFloatingActions,
@@ -634,7 +640,7 @@ private fun VelocityAppShell(
                 modifier = Modifier
                     .align(Alignment.BottomEnd)
                     .navigationBarsPadding()
-                    .padding(end = 16.dp, bottom = 12.dp)
+                    .padding(end = 16.dp, bottom = fabBottomPadding)
                     .zIndex(2f)
             ) {
                 Row(
@@ -777,7 +783,8 @@ private fun DownloadsScreen(
     onRefreshLink: (DownloadEntity, String, String?) -> Unit,
     onLoadTorrentFiles: suspend (String) -> List<TorrentFileInfo>,
     onUpdateTorrentFiles: (DownloadEntity, List<Int>) -> Unit,
-    onToggleTorrentSequential: (DownloadEntity, Boolean) -> Unit
+    onToggleTorrentSequential: (DownloadEntity, Boolean) -> Unit,
+    onAdVisibilityChanged: (Boolean) -> Unit = {}
 ) {
     val context = LocalContext.current
     val musicController = remember(context) { MusicPlaybackController.getInstance(context) }
@@ -1066,14 +1073,14 @@ private fun DownloadsScreen(
             } else {
                 LazyColumn(
                     modifier = Modifier.fillMaxSize(),
-                    contentPadding = PaddingValues(bottom = 84.dp)
+                    contentPadding = PaddingValues(bottom = if (page == 0 && settings.adsEnabled) 144.dp else 84.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
-                    itemsIndexed(pageItems, key = { _, item -> item.id }) { idx, item ->
+                    items(pageItems, key = { it.id }) { item ->
                         val isDeleted = item.status == DownloadStatus.COMPLETED && deletedDownloadIds.contains(item.id)
-                        Column(modifier = Modifier.animateItem()) {
+                        Box(modifier = Modifier.animateItem()) {
                             DownloadItemCard(
                                 item = item,
-                                rowIndex = idx,
                                 isDeleted = isDeleted,
                                 isExtracting = extractingIds.contains(item.id),
                                 defaultDeleteFromStorage = settings.deleteFileFromStorageOnRemove,
@@ -1102,15 +1109,16 @@ private fun DownloadsScreen(
                                     currentSeq to { onToggleTorrentSequential(item, !currentSeq) }
                                 } else null
                             )
-                            HorizontalDivider(
-                                color = ObsidianColors.HairlineBorder.copy(alpha = 0.55f),
-                                thickness = 0.5.dp
-                            )
                         }
                     }
                 }
             }
         }
+
+        MinimalNativeAdStrip(
+            enabled = settings.adsEnabled && pagerState.currentPage == 0,
+            onAdVisibilityChanged = onAdVisibilityChanged
+        )
     }
 
     refreshTarget?.let { target ->
@@ -1222,7 +1230,6 @@ private fun MiniMusicPlayerStrip(
 @Composable
 private fun DownloadItemCard(
     item: DownloadEntity,
-    rowIndex: Int,
     isDeleted: Boolean,
     isExtracting: Boolean,
     defaultDeleteFromStorage: Boolean,
@@ -1338,10 +1345,19 @@ private fun DownloadItemCard(
         label = "swipe_trash_scale"
     )
     val cardShape = RoundedCornerShape(12.dp)
+    val cardBorderColor = when {
+        thresholdReached || deleteArmed -> ObsidianColors.CoralRed.copy(alpha = 0.75f)
+        item.status == DownloadStatus.ERROR -> ObsidianColors.CoralRed.copy(alpha = 0.55f)
+        item.status == DownloadStatus.ACTIVE || item.status == DownloadStatus.EXTRACTING ->
+            ObsidianColors.ElectricMint.copy(alpha = 0.30f)
+        else -> ObsidianColors.HairlineBorder
+    }
 
     Box(
         modifier = modifier
             .fillMaxWidth()
+            .clip(cardShape)
+            .border(1.dp, cardBorderColor, cardShape)
             .then(
                 if (swipeEnabled) {
                     Modifier.pointerInput(item.id, isCompleted) {
@@ -1456,7 +1472,8 @@ private fun DownloadItemCard(
             Box(
                 modifier = Modifier
                     .matchParentSize()
-                    .background(ObsidianColors.CoralRed.copy(alpha = 0.08f + 0.18f * revealFraction))
+                    .clip(cardShape)
+                    .background(ObsidianColors.CoralRed.copy(alpha = 0.08f + 0.18f * revealFraction), cardShape)
                     .padding(horizontal = 18.dp),
                 contentAlignment = if (isCompleted) Alignment.CenterEnd else Alignment.CenterStart
             ) {
@@ -1508,20 +1525,20 @@ private fun DownloadItemCard(
         val typeVisual = remember(item.fileName, item.sourceType, item.finalUri) {
             fileTypeVisual(item.fileName, item.sourceType, item.finalUri)
         }
-        val baseRowBg = if (rowIndex % 2 == 0) ObsidianColors.ElevatedCard else ObsidianColors.Background
         val rowBg = when {
             thresholdReached || deleteArmed -> ObsidianColors.CoralRed.copy(alpha = 0.14f)
             item.status == DownloadStatus.ERROR -> ObsidianColors.CoralRed.copy(alpha = 0.08f)
-            else -> baseRowBg
+            else -> ObsidianColors.ElevatedCard
         }
 
         Box(
             modifier = Modifier
                 .fillMaxWidth()
                 .graphicsLayer { translationX = currentOffset }
-                .background(rowBg)
+                .clip(cardShape)
+                .background(rowBg, cardShape)
                 .then(if (isCompleted && !isDeleted) Modifier.clickable { onOpenFile() } else Modifier)
-                .padding(horizontal = 10.dp, vertical = 8.dp)
+                .padding(horizontal = 12.dp, vertical = 10.dp)
         ) {
             Column(
                 modifier = Modifier
@@ -2533,7 +2550,6 @@ private fun DeleteConfirmDialog(
 private fun ControlScreen(
     snapshot: NetMergeSnapshot,
     settings: VelocitySettings,
-    ytDlpStatus: String?,
     isFilterUpdating: Boolean,
     filterStatusText: String?,
     onBack: () -> Unit,
@@ -2561,17 +2577,17 @@ private fun ControlScreen(
     onToggleAutoSortByCategory: (Boolean) -> Unit,
     onToggleDeleteFileFromStorageOnRemove: (Boolean) -> Unit,
     onDownloadsViewModeChange: (DownloadsViewMode) -> Unit,
-    onUpdateYtDlp: () -> Unit,
     batteryOptGranted: Boolean = false,
     onRequestBatteryOptimization: () -> Unit = {},
     trashEntries: List<TrashEntry> = emptyList(),
     onRefreshTrash: () -> Unit = {},
     onRestoreTrash: (String) -> Unit = {},
     onDeleteTrashForever: (String) -> Unit = {},
-    onEmptyTrash: () -> Unit = {}
+    onEmptyTrash: () -> Unit = {},
+    onToggleAds: (Boolean) -> Unit = {}
 ) {
     val safLauncher = rememberLauncherForActivityResult(
-        ActivityResultContracts.OpenDocumentTree()
+        SafDocumentUtils.OpenDocumentTreeWithHint()
     ) { uri ->
         if (uri != null) onSelectSafUri(uri)
     }
@@ -3109,7 +3125,12 @@ private fun ControlScreen(
                             accentColor = ObsidianColors.PureWhite,
                             textColor = ObsidianColors.Background,
                             filled = true,
-                            onClick = { safLauncher.launch(null) }
+                            onClick = {
+                                val hint = settings.safTreeUri?.let {
+                                    runCatching { Uri.parse(it) }.getOrNull()
+                                } ?: SafDocumentUtils.defaultVelocityInitialUri()
+                                safLauncher.launch(hint)
+                            }
                         )
                     }
                 }
@@ -3331,23 +3352,6 @@ private fun ControlScreen(
                         }
                     )
                 }
-
-                SettingsHairlineDivider()
-
-                SettingsRowHeader(
-                    icon = Icons.Default.SystemUpdateAlt,
-                    accentColor = ObsidianColors.NeoGold,
-                    title = "Social Media Extractor",
-                    subtitle = ytDlpStatus ?: "Update yt-dlp for YouTube, Instagram, X & TikTok"
-                ) {
-                    SettingsActionPill(
-                        text = "UPDATE",
-                        accentColor = ObsidianColors.NeoGold,
-                        textColor = ObsidianColors.Background,
-                        filled = true,
-                        onClick = onUpdateYtDlp
-                    )
-                }
             }
         }
 
@@ -3415,6 +3419,24 @@ private fun ControlScreen(
                     onCheckedChange = onToggleBlockAdultContent
                 )
             }
+        }
+
+        Spacer(modifier = Modifier.height(16.dp))
+
+        SettingsCategoryHeader(
+            icon = Icons.Default.Bolt,
+            title = "SUPPORT & ADS",
+            accentColor = ObsidianColors.NeoGold
+        )
+        NeoPopCard {
+            SettingsSwitchRow(
+                icon = Icons.Default.Bolt,
+                accentColor = ObsidianColors.NeoGold,
+                title = "Show Minimal Ads",
+                subtitle = "Optional small ad at the bottom of the Downloads screen",
+                checked = settings.adsEnabled,
+                onCheckedChange = onToggleAds
+            )
         }
     }
 

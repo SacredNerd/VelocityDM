@@ -77,7 +77,8 @@ data class VelocitySettings(
     val autoRetryEnabled: Boolean = true,
     val searchEngine: BrowserSearchEngine = BrowserSearchEngine.GOOGLE,
     val forceDarkWeb: Boolean = false,
-    val batteryOptimizationPrompted: Boolean = false
+    val batteryOptimizationPrompted: Boolean = false,
+    val adsEnabled: Boolean = true
 )
 
 @Singleton
@@ -115,6 +116,7 @@ class SettingsRepository @Inject constructor(
         val SEARCH_ENGINE = stringPreferencesKey("browser_search_engine")
         val FORCE_DARK_WEB = booleanPreferencesKey("browser_force_dark_web")
         val BATTERY_OPTIMIZATION_PROMPTED = booleanPreferencesKey("battery_optimization_prompted")
+        val ADS_ENABLED = booleanPreferencesKey("ads_enabled")
     }
 
     internal companion object {
@@ -158,7 +160,8 @@ class SettingsRepository @Inject constructor(
                 autoRetryEnabled = prefs[Keys.AUTO_RETRY_ENABLED] ?: true,
                 searchEngine = searchEngine,
                 forceDarkWeb = prefs[Keys.FORCE_DARK_WEB] ?: false,
-                batteryOptimizationPrompted = prefs[Keys.BATTERY_OPTIMIZATION_PROMPTED] ?: false
+                batteryOptimizationPrompted = prefs[Keys.BATTERY_OPTIMIZATION_PROMPTED] ?: false,
+                adsEnabled = prefs[Keys.ADS_ENABLED] ?: true
             )
         }
     }
@@ -221,6 +224,10 @@ class SettingsRepository @Inject constructor(
 
     suspend fun setAdBlockEnabled(enabled: Boolean) {
         context.dataStore.edit { it[Keys.AD_BLOCK_ENABLED] = enabled }
+    }
+
+    suspend fun setAdsEnabled(enabled: Boolean) {
+        context.dataStore.edit { it[Keys.ADS_ENABLED] = enabled }
     }
 
     suspend fun setBlockAdultContent(enabled: Boolean) {

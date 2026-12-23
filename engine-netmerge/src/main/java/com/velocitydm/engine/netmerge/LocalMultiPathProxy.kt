@@ -138,7 +138,7 @@ class LocalMultiPathProxy internal constructor(
             }
             wifi != null -> wifi to false
             cell != null -> cell to true
-            else -> null to false
+            else -> null to netState.isDefaultTransportCellular()
         }
     }
 
@@ -325,7 +325,10 @@ class LocalMultiPathProxy internal constructor(
         host: String,
         port: Int
     ): Pair<Socket, Boolean>? {
-        connectBoundSocket(primaryNetwork, host, port)?.let { return it to primaryCellular }
+        connectBoundSocket(primaryNetwork, host, port)?.let { (sock, usedUnboundFallback) ->
+            val actualCellular = if (usedUnboundFallback) netState.isDefaultTransportCellular() else primaryCellular
+            return sock to actualCellular
+        }
         if (!netState.turboMergeEnabled) return null
 
         val wifi = netState.wifiNetwork
@@ -333,10 +336,13 @@ class LocalMultiPathProxy internal constructor(
         val fallbackPair = if (primaryCellular) (wifi to false) else (cell to true)
         val fallbackNet = fallbackPair.first ?: return null
         if (fallbackNet == primaryNetwork) return null
-        return connectBoundSocket(fallbackNet, host, port)?.let { it to fallbackPair.second }
+        return connectBoundSocket(fallbackNet, host, port)?.let { (sock, usedUnboundFallback) ->
+            val actualCellular = if (usedUnboundFallback) netState.isDefaultTransportCellular() else fallbackPair.second
+            sock to actualCellular
+        }
     }
 
-    private fun connectBoundSocket(network: Network?, host: String, port: Int): Socket? {
+    private fun connectBoundSocket(network: Network?, host: String, port: Int): Pair<Socket, Boolean>? {
         if (port !in 1..65535) return null
         val isLoopback = host == "127.0.0.1" ||
             host.equals("localhost", ignoreCase = true) ||
@@ -363,7 +369,7 @@ class LocalMultiPathProxy internal constructor(
                     network.bindSocket(socket)
                 }
                 socket.connect(InetSocketAddress(addr, port), CONNECT_TIMEOUT_MS)
-                return socket
+                return socket to (network == null)
             } catch (e: Exception) {
                 lastErr = e
                 runCatching { socket.close() }
@@ -378,7 +384,7 @@ class LocalMultiPathProxy internal constructor(
                     fallbackSock.receiveBufferSize = SOCKET_BUFFER_SIZE
                     fallbackSock.sendBufferSize = SOCKET_BUFFER_SIZE
                     fallbackSock.connect(InetSocketAddress(addr, port), CONNECT_TIMEOUT_MS)
-                    return fallbackSock
+                    return fallbackSock to true
                 } catch (_: Exception) {
                     runCatching { fallbackSock.close() }
                 }

@@ -8,7 +8,7 @@ plugins {
 
 android {
     namespace = "com.velocitydm.engine.aria2"
-    compileSdk = 34
+    compileSdk = 36
 
     defaultConfig {
         minSdk = 26
@@ -26,6 +26,7 @@ android {
 dependencies {
     implementation(project(":core-storage"))
     implementation(project(":engine-netmerge"))
+    implementation(libs.youtubedl.aria2c)
     implementation(libs.androidx.core.ktx)
     implementation(libs.kotlinx.coroutines.android)
     implementation(libs.kotlinx.serialization.json)

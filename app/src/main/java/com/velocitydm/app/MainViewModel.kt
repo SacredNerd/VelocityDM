@@ -24,7 +24,7 @@ import com.velocitydm.engine.aria2.DownloadScheduleManager
 import com.velocitydm.engine.aria2.TorrentFileInfo
 import com.velocitydm.engine.netmerge.NetMergeSnapshot
 import com.velocitydm.engine.netmerge.NetworkMonitor
-import com.velocitydm.engine.ytdlp.YtDlpExtractor
+import com.velocitydm.engine.aria2.HlsStreamDownloader
 import com.velocitydm.feature.browser.BrowserClearDataHelper
 import com.velocitydm.feature.browser.BrowserDownloadCapture
 import com.velocitydm.feature.browser.BrowserResolvedMediaFormat
@@ -72,7 +72,7 @@ class MainViewModel @Inject constructor(
     private val downloadCoordinator: DownloadCoordinator,
     private val settingsRepository: SettingsRepository,
     private val networkMonitor: NetworkMonitor,
-    private val ytDlpExtractor: YtDlpExtractor,
+    private val hlsStreamDownloader: HlsStreamDownloader,
     private val storageExporter: StorageExporter,
     private val trashRepository: TrashRepository,
     private val zipExtractor: ZipExtractor,
@@ -86,9 +86,6 @@ class MainViewModel @Inject constructor(
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), VelocitySettings())
 
     val netMergeSnapshot: StateFlow<NetMergeSnapshot> = networkMonitor.snapshot
-
-    private val _ytDlpStatus = MutableStateFlow<String?>(null)
-    val ytDlpStatus: StateFlow<String?> = _ytDlpStatus.asStateFlow()
 
     val isFilterUpdating: StateFlow<Boolean> = uBlockFilterRepository.isUpdating
     val filterStatusText: StateFlow<String?> = uBlockFilterRepository.statusText
@@ -181,7 +178,7 @@ class MainViewModel @Inject constructor(
                     it.endsWith(".m3u8") || it.endsWith(".mpd")
                 }
                 if (item.sourceType == DownloadSourceType.SOCIAL_MEDIA || isHlsOrDash) {
-                    ytDlpExtractor.retryEntity(item)
+                    hlsStreamDownloader.resumeEntity(item)
                 } else {
                     downloadCoordinator.resume(item)
                 }
@@ -196,7 +193,7 @@ class MainViewModel @Inject constructor(
                 it.endsWith(".m3u8") || it.endsWith(".mpd")
             }
             if (entity.sourceType == DownloadSourceType.SOCIAL_MEDIA || isHlsOrDash) {
-                ytDlpExtractor.retryEntity(entity)
+                hlsStreamDownloader.resumeEntity(entity)
             } else {
                 downloadCoordinator.resume(entity)
             }
@@ -225,7 +222,7 @@ class MainViewModel @Inject constructor(
             if (entity.sourceType == DownloadSourceType.SOCIAL_MEDIA &&
                 entity.status != DownloadStatus.COMPLETED
             ) {
-                ytDlpExtractor.cancel(entity.id)
+                hlsStreamDownloader.cancel(entity.id)
             } else if (deleteFromStorage && entity.status == DownloadStatus.COMPLETED) {
                 downloadCoordinator.deleteWithFile(entity, permanent = permanent)
                 refreshTrashEntries()
@@ -369,13 +366,12 @@ class MainViewModel @Inject constructor(
                     if (!cap.userAgent.isNullOrBlank()) put("User-Agent", cap.userAgent!!)
                     if (!cap.referer.isNullOrBlank()) put("Referer", cap.referer!!)
                 }
-                ytDlpExtractor.enqueueStreamUrlDownload(
+                hlsStreamDownloader.enqueueStreamDownload(
                     streamUrl = cap.url.trim(),
                     customFileName = name,
                     headers = headers,
                     turboMerge = currentSettings.turboMergeEnabled,
-                    customSafTreeUri = currentSettings.safTreeUri,
-                    relativeSubdir = cap.relativeDir
+                    customSafTreeUri = currentSettings.safTreeUri
                 )
                 started++
             }
@@ -389,40 +385,7 @@ class MainViewModel @Inject constructor(
     suspend fun resolveSocialMediaFormats(
         url: String,
         cookies: String?
-    ): List<BrowserResolvedMediaFormat> {
-        val targetUrl = canonicalizeSocialProbeUrl(url)
-        val info = ytDlpExtractor.probeUrl(targetUrl, cookies).getOrNull()
-            ?: ytDlpExtractor.fastOEmbedProbe(targetUrl)
-            ?: ytDlpExtractor.fallbackSocialInfo(targetUrl, null)
-        return info.formats.map { fmt ->
-            val ext = when (fmt.id) {
-                "mp3" -> "mp3"
-                "m4a" -> "m4a"
-                else -> "mp4"
-            }
-            BrowserResolvedMediaFormat(
-                id = fmt.id,
-                label = fmt.label,
-                title = info.title,
-                ext = ext,
-                isAudioOnly = fmt.isAudioOnly,
-                estimatedBytes = fmt.estimatedBytes,
-                pageUrl = targetUrl
-            )
-        }
-    }
-
-    private fun canonicalizeSocialProbeUrl(rawUrl: String): String {
-        val parsed = runCatching { android.net.Uri.parse(rawUrl.trim()) }.getOrNull() ?: return rawUrl
-        val host = parsed.host?.lowercase().orEmpty()
-        if (host == "music.youtube.com" || host.endsWith(".youtube.com") || host == "youtube.com") {
-            val videoId = parsed.getQueryParameter("v")?.takeIf { it.isNotBlank() }
-            if (videoId != null) {
-                return "https://www.youtube.com/watch?v=$videoId"
-            }
-        }
-        return rawUrl
-    }
+    ): List<BrowserResolvedMediaFormat> = emptyList()
 
     fun setCellularCapMb(capMb: Long) {
         viewModelScope.launch { settingsRepository.setCellularCapMb(capMb) }
@@ -442,6 +405,15 @@ class MainViewModel @Inject constructor(
 
     fun setAdBlockEnabled(enabled: Boolean) {
         viewModelScope.launch { settingsRepository.setAdBlockEnabled(enabled) }
+    }
+
+    fun setAdsEnabled(enabled: Boolean) {
+        viewModelScope.launch {
+            settingsRepository.setAdsEnabled(enabled)
+            _uiMessages.tryEmit(
+                if (enabled) "Optional ads enabled" else "Ads disabled"
+            )
+        }
     }
 
     fun setBlockAdultContent(enabled: Boolean) {
@@ -573,7 +545,7 @@ class MainViewModel @Inject constructor(
             val cleanPath = trimmedUrl.substringBefore('#').substringBefore('?').lowercase()
             val isStream = cleanPath.endsWith(".m3u8") || cleanPath.endsWith(".mpd")
             if (entity.sourceType == DownloadSourceType.SOCIAL_MEDIA || isStream) {
-                ytDlpExtractor.retryEntity(entity)
+                hlsStreamDownloader.resumeEntity(entity)
                 _uiMessages.tryEmit("Re-downloading ${entity.fileName}")
                 return@launch
             }
@@ -726,17 +698,6 @@ class MainViewModel @Inject constructor(
 
     fun dismissZipPrompt() {
         _zipPasswordPrompt.value = null
-    }
-
-    fun updateYtDlp() {
-        viewModelScope.launch {
-            _ytDlpStatus.value = "Updating yt-dlp..."
-            val res = ytDlpExtractor.updateYtDlp()
-            _ytDlpStatus.value = res.fold(
-                onSuccess = { "yt-dlp: $it" },
-                onFailure = { "Update failed: ${it.message}" }
-            )
-        }
     }
 }
 

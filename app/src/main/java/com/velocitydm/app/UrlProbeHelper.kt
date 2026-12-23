@@ -138,23 +138,9 @@ class UrlProbeHelper @Inject constructor() {
         .readTimeout(10, TimeUnit.SECONDS)
         .build()
 
-    private val socialDomains = listOf(
-        "youtube.com",
-        "youtu.be",
-        "instagram.com",
-        "x.com",
-        "twitter.com",
-        "tiktok.com",
-        "reddit.com",
-        "facebook.com",
-        "fb.watch",
-        "vimeo.com"
-    )
-
     fun isSocialMediaUrl(url: String): Boolean {
-        val host = url.trim().toHttpUrlOrNull()?.host?.lowercase().orEmpty()
-        if (host.isEmpty()) return false
-        return socialDomains.any { host == it || host.endsWith(".$it") }
+        // Play Store build uses 1DM-style generic media sniffing rather than platform extractors
+        return false
     }
 
     fun isMagnetOrTorrent(url: String): Boolean {

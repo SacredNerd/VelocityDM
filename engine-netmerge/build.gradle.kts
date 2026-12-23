@@ -7,7 +7,7 @@ plugins {
 
 android {
     namespace = "com.velocitydm.engine.netmerge"
-    compileSdk = 34
+    compileSdk = 36
 
     defaultConfig {
         minSdk = 26

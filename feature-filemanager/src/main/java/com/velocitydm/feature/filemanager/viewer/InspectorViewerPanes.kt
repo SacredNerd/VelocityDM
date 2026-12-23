@@ -164,44 +164,17 @@ fun ApkInspectorPane(
             }
 
             NeoPopButton(
-                onClick = {
-                    val target = resolvedFile
-                    if (target == null) {
-                        onInstallOrOpenWith()
-                        return@NeoPopButton
-                    }
-                    if (isInstalling) return@NeoPopButton
-                    isInstalling = true
-                    scope.launch {
-                        val res = ApkSplitInstaller.installApkOrBundle(context, target)
-                        isInstalling = false
-                        res.onFailure { err ->
-                            Toast.makeText(
-                                context,
-                                err.localizedMessage ?: "Install failed",
-                                Toast.LENGTH_SHORT
-                            ).show()
-                        }
-                    }
-                },
+                onClick = onInstallOrOpenWith,
                 faceColor = ObsidianColors.ElectricMint,
                 edgeColor = ObsidianColors.ElectricMintDim,
                 bottomEdgeColor = ObsidianColors.ElectricMintDim,
                 height = 46.dp,
                 modifier = Modifier.fillMaxWidth()
             ) {
-                if (isInstalling) {
-                    CircularProgressIndicator(color = ObsidianColors.Background, strokeWidth = 2.dp, modifier = Modifier.size(16.dp))
-                } else {
-                    Icon(Icons.Default.Android, null, tint = ObsidianColors.Background, modifier = Modifier.size(18.dp))
-                }
+                Icon(Icons.Default.Android, null, tint = ObsidianColors.Background, modifier = Modifier.size(18.dp))
                 Spacer(modifier = Modifier.width(6.dp))
                 Text(
-                    when {
-                        isInstalling -> "PREPARING INSTALL..."
-                        meta.isSplitBundle -> "INSTALL SPLIT APK (${meta.entries.size})"
-                        else -> "INSTALL APK"
-                    },
+                    "OPEN WITH...",
                     style = NeoPopTypography.LabelUppercase.copy(color = ObsidianColors.Background)
                 )
             }

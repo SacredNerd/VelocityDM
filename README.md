@@ -93,6 +93,37 @@ cd VelocityDM
 
 ---
 
+## 🔒 Privacy Policy
+
+**Effective Date:** December 23, 2026  
+**App:** Velocity Download Manager (`com.velocitydm.app`)
+
+Velocity Download Manager is built to respect your privacy. Most processing happens locally on your device, and we do not operate developer servers to collect or store your personal files or browsing activity.
+
+### 1. Information Stay-on-Device
+- **Downloads & Files:** Files you download, manage, extract, or view (video, audio, images, PDFs, archives) remain strictly on your device.
+- **Browser Data:** Bookmarks, history, tabs, and filter rules in the built-in browser are stored locally on your device.
+- **No Account Required:** Velocity does not require registration, login, or cloud sync.
+
+### 2. Advertising & Consent (Google AdMob & UMP)
+The Google Play edition of Velocity integrates the **Google Mobile Ads SDK (AdMob)** and **Google User Messaging Platform (UMP)** to show non-intrusive native ads and honor regional privacy consent choices:
+- **Data Collected by Google AdMob:** Google's SDK may automatically collect **Device or other IDs** (such as the Android Advertising ID), IP address (used for approximate location/country), app/ad interaction events, and crash/performance diagnostics for ad delivery, measurement, and fraud prevention. All data transmitted by the SDK is encrypted in transit.
+- **Your Controls:** You can manage consent choices when prompted by the UMP consent dialog, reset or opt out of personalized advertising in Android **Settings → Privacy → Ads**, or toggle in-app ads in Velocity **Settings → Support & Ads**.
+- **Third-Party Policy:** Learn how Google uses information from apps that use its services at [Google Privacy & Terms](https://policies.google.com/privacy) and [Google Advertising Technologies](https://policies.google.com/technologies/ads).
+
+### 3. Permissions Used
+- **Network Access (`INTERNET`, `ACCESS_NETWORK_STATE`, `CHANGE_NETWORK_STATE`):** Required to download files you request, aggregate Wi-Fi and Cellular links (Net-Merge), browse web pages, and load ads.
+- **Files & Media Access (Android Storage Access Framework / Scoped Storage):** Used only to save your downloads and let you browse, manage, or play local files you choose.
+- **Notifications & Foreground Services:** Used to display active download progress and media playback controls.
+
+### 4. Children's Privacy
+Velocity Download Manager is not directed at children under 13 and does not knowingly collect personal information from children.
+
+### 5. Changes & Contact
+Updates to this Privacy Policy will be posted on this page with an updated effective date. For privacy questions or requests, open an issue at [github.com/SacredNerd/VelocityDM/issues](https://github.com/SacredNerd/VelocityDM/issues) or use the developer contact email listed on the Google Play Store listing.
+
+---
+
 ## 📄 License
 
 Licensed under the **GNU General Public License v3.0** — see [LICENSE](LICENSE) for details.

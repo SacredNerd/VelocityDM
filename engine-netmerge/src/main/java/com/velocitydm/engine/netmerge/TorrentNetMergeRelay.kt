@@ -589,7 +589,7 @@ class TorrentNetMergeRelay internal constructor(
         val networks = buildList<Pair<Network?, Boolean>> {
             if (cell != null && netState.turboMergeEnabled) add(cell to true)
             if (wifi != null) add(wifi to false)
-            if (isEmpty()) add(null to false)
+            if (isEmpty()) add(null to netState.isDefaultTransportCellular())
         }
 
         val extraUdp = extraTrackers
@@ -807,7 +807,7 @@ class TorrentNetMergeRelay internal constructor(
             }
             cell != null -> cell to true
             wifi != null -> wifi to false
-            else -> null to false
+            else -> null to netState.isDefaultTransportCellular()
         }
     }
 

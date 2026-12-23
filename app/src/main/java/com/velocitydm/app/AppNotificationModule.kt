@@ -9,8 +9,8 @@ import com.velocitydm.core.storage.model.DownloadSourceType
 import com.velocitydm.engine.aria2.DownloadActionIntentFactory
 import com.velocitydm.engine.aria2.DownloadCoordinator
 import com.velocitydm.engine.aria2.DownloadNotificationContract
+import com.velocitydm.engine.aria2.HlsStreamDownloader
 import com.velocitydm.engine.aria2.SocialDownloadControl
-import com.velocitydm.engine.ytdlp.YtDlpExtractor
 import dagger.Binds
 import dagger.Module
 import dagger.hilt.InstallIn
@@ -110,14 +110,14 @@ class AppStreamDownloadHandler @Inject constructor(
 
 @Singleton
 class AppSocialDownloadControl @Inject constructor(
-    private val ytDlpExtractor: YtDlpExtractor
+    private val hlsStreamDownloader: HlsStreamDownloader
 ) : SocialDownloadControl {
     override fun resumeSocial(entity: DownloadEntity) {
-        ytDlpExtractor.retryEntity(entity)
+        hlsStreamDownloader.resumeEntity(entity)
     }
 
     override suspend fun cancelSocial(id: String) {
-        ytDlpExtractor.cancel(id)
+        hlsStreamDownloader.cancel(id)
     }
 }
 

@@ -1,17 +1,25 @@
 package com.velocitydm.feature.filemanager.data
 
+import android.app.RecoverableSecurityException
+import android.content.ContentUris
 import android.content.ContentValues
 import android.content.Context
 import android.content.Intent
+import android.content.IntentSender
 import android.media.MediaScannerConnection
 import android.net.Uri
+import android.os.Build
 import android.os.Environment
+import android.provider.DocumentsContract
 import android.provider.MediaStore
 import androidx.core.content.FileProvider
 import androidx.documentfile.provider.DocumentFile
 import com.velocitydm.core.storage.db.DownloadDao
+import com.velocitydm.core.storage.export.SafDocumentUtils
 import com.velocitydm.core.storage.export.StorageExporter
+import com.velocitydm.core.storage.export.TrashEntry
 import com.velocitydm.core.storage.export.TrashRepository
+import com.velocitydm.core.storage.prefs.SettingsRepository
 import com.velocitydm.feature.filemanager.model.ChecksumReport
 import com.velocitydm.feature.filemanager.model.DiskMapSegment
 import com.velocitydm.feature.filemanager.model.FileNodeLocation
@@ -19,6 +27,7 @@ import com.velocitydm.feature.filemanager.model.TreeNode
 import dagger.hilt.android.qualifiers.ApplicationContext
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.withContext
 import java.io.File
 import java.io.FileInputStream
@@ -194,7 +203,8 @@ class FileOperationsRepository @Inject constructor(
     @ApplicationContext private val context: Context,
     private val storageExporter: StorageExporter,
     private val downloadDao: DownloadDao,
-    private val trashRepository: TrashRepository
+    private val trashRepository: TrashRepository,
+    private val settingsRepository: SettingsRepository
 ) {
     private val archivePreviewDir: File
         get() = File(context.cacheDir, "archive_preview").apply {
@@ -393,13 +403,19 @@ class FileOperationsRepository @Inject constructor(
                 mimes.add(FileTypeClassifier.guessMimeType(file.name))
             }
 
-            fun addSafDoc(doc: DocumentFile) {
+            fun addSafEntry(treeUri: Uri, docUri: Uri) {
                 if (uris.size >= maxSharedFiles) return
-                if (doc.isDirectory) {
-                    doc.listFiles().forEach { child -> addSafDoc(child) }
-                } else if (doc.isFile) {
-                    uris.add(doc.uri)
-                    mimes.add(doc.type ?: FileTypeClassifier.guessMimeType(doc.name.orEmpty()))
+                val effective = SafDocumentUtils.effectiveDocumentUri(context, treeUri, docUri)
+                val info = SafDocumentUtils.queryDocumentInfo(context, effective)
+                if (info?.isDirectory == true) {
+                    SafDocumentUtils.queryChildDocuments(context, treeUri, effective).forEach { child ->
+                        addSafEntry(treeUri, child.documentUri)
+                    }
+                } else {
+                    uris.add(effective)
+                    val mime = info?.mimeType?.takeIf { it.isNotBlank() }
+                        ?: FileTypeClassifier.guessMimeType(info?.displayName.orEmpty())
+                    mimes.add(mime)
                 }
             }
 
@@ -421,9 +437,7 @@ class FileOperationsRepository @Inject constructor(
                         mimes.add(node.mimeType)
                     }
                     is FileNodeLocation.SafNode -> {
-                        val doc = DocumentFile.fromTreeUri(context, Uri.parse(loc.documentUri))
-                            ?: DocumentFile.fromSingleUri(context, Uri.parse(loc.documentUri))
-                        if (doc != null) addSafDoc(doc)
+                        addSafEntry(Uri.parse(loc.treeUri), Uri.parse(loc.documentUri))
                     }
                     is FileNodeLocation.ArchiveEntry -> {
                         if (!loc.isDirectory) {
@@ -464,18 +478,35 @@ class FileOperationsRepository @Inject constructor(
         withContext(Dispatchers.IO) {
             runCatching {
                 val safe = LocalFileOps.requireValidSegment(folderName, "Folder name cannot be empty")
+                val preferredSaf = settingsRepository.settings.first().safTreeUri
                 when (parentLocation) {
                     is FileNodeLocation.LocalFile -> {
-                        LocalFileOps.createFolder(parentLocation.asFile(), safe)
+                        val dir = parentLocation.asFile()
+                        val safPair = SafDocumentUtils.resolveDocumentInTrees(context, dir.absolutePath, preferredSaf)
+                        if (safPair != null && !dir.canWrite()) {
+                            SafDocumentUtils.createDirectory(context, safPair.first, safPair.second, safe)
+                                ?: error("Unable to create SAF folder")
+                        } else if (!dir.canWrite() && Build.VERSION.SDK_INT >= Build.VERSION_CODES.R && !Environment.isExternalStorageManager()) {
+                            throw SafGrantRequiredException(
+                                blockedPaths = listOf(dir.absolutePath),
+                                suggestedInitialUri = SafDocumentUtils.suggestInitialUriForPaths(listOf(dir.absolutePath)),
+                                message = "Grant folder access to create folders inside \"${dir.name}\""
+                            )
+                        } else {
+                            LocalFileOps.createFolder(dir, safe)
+                        }
                     }
                     is FileNodeLocation.SafNode -> {
-                        val doc = DocumentFile.fromTreeUri(context, Uri.parse(parentLocation.documentUri))
-                            ?: DocumentFile.fromSingleUri(context, Uri.parse(parentLocation.documentUri))
-                            ?: error("Cannot access SAF directory")
-                        doc.createDirectory(safe) ?: error("Unable to create SAF folder")
+                        SafDocumentUtils.createDirectory(
+                            context = context,
+                            treeUri = Uri.parse(parentLocation.treeUri),
+                            parentDocUri = Uri.parse(parentLocation.documentUri),
+                            displayName = safe
+                        ) ?: error("Unable to create SAF folder")
                     }
                     else -> error("Cannot create folder in this location")
                 }
+                storageExporter.notifyStorageChanged()
                 Unit
             }.onFailure { if (it is CancellationException) throw it }
         }
@@ -488,24 +519,52 @@ class FileOperationsRepository @Inject constructor(
         runCatching {
             val safe = LocalFileOps.requireValidSegment(fileName, "File name cannot be empty")
             val bytes = initialContent.toByteArray(Charsets.UTF_8)
+            val preferredSaf = settingsRepository.settings.first().safTreeUri
             when (parentLocation) {
                 is FileNodeLocation.LocalFile -> {
-                    LocalFileOps.createTextFile(parentLocation.asFile(), safe, initialContent)
+                    val dir = parentLocation.asFile()
+                    val safPair = SafDocumentUtils.resolveDocumentInTrees(context, dir.absolutePath, preferredSaf)
+                    if (safPair != null && !dir.canWrite()) {
+                        val created = SafDocumentUtils.createFile(
+                            context = context,
+                            treeUri = safPair.first,
+                            parentDocUri = safPair.second,
+                            mimeType = FileTypeClassifier.guessMimeType(safe),
+                            displayName = safe
+                        ) ?: error("Unable to create file")
+                        context.contentResolver.openOutputStream(created)?.use { it.write(bytes) }
+                            ?: run {
+                                runCatching { SafDocumentUtils.deleteDocument(context, safPair.first, created) }
+                                error("Unable to write file")
+                            }
+                    } else if (!dir.canWrite() && Build.VERSION.SDK_INT >= Build.VERSION_CODES.R && !Environment.isExternalStorageManager()) {
+                        throw SafGrantRequiredException(
+                            blockedPaths = listOf(dir.absolutePath),
+                            suggestedInitialUri = SafDocumentUtils.suggestInitialUriForPaths(listOf(dir.absolutePath)),
+                            message = "Grant folder access to create files inside \"${dir.name}\""
+                        )
+                    } else {
+                        LocalFileOps.createTextFile(dir, safe, initialContent)
+                    }
                 }
                 is FileNodeLocation.SafNode -> {
-                    val doc = DocumentFile.fromTreeUri(context, Uri.parse(parentLocation.documentUri))
-                        ?: DocumentFile.fromSingleUri(context, Uri.parse(parentLocation.documentUri))
-                        ?: error("Cannot access SAF directory")
-                    val created = doc.createFile(FileTypeClassifier.guessMimeType(safe), safe)
-                        ?: error("Unable to create file")
-                    context.contentResolver.openOutputStream(created.uri)?.use { it.write(bytes) }
+                    val treeUri = Uri.parse(parentLocation.treeUri)
+                    val created = SafDocumentUtils.createFile(
+                        context = context,
+                        treeUri = treeUri,
+                        parentDocUri = Uri.parse(parentLocation.documentUri),
+                        mimeType = FileTypeClassifier.guessMimeType(safe),
+                        displayName = safe
+                    ) ?: error("Unable to create file")
+                    context.contentResolver.openOutputStream(created)?.use { it.write(bytes) }
                         ?: run {
-                            runCatching { created.delete() }
+                            runCatching { SafDocumentUtils.deleteDocument(context, treeUri, created) }
                             error("Unable to write file")
                         }
                 }
                 else -> error("Cannot create file in this location")
             }
+            storageExporter.notifyStorageChanged()
             Unit
         }.onFailure { if (it is CancellationException) throw it }
     }
@@ -514,26 +573,59 @@ class FileOperationsRepository @Inject constructor(
         withContext(Dispatchers.IO) {
             runCatching {
                 val safe = LocalFileOps.requireValidSegment(newName, "Name cannot be empty")
+                val preferredSaf = settingsRepository.settings.first().safTreeUri
                 when (val loc = node.location) {
                     is FileNodeLocation.LocalFile -> {
                         val oldFile = loc.asFile()
-                        val renamed = LocalFileOps.renameLocal(oldFile, safe)
-                        runCatching {
-                            downloadDao.updateFinalUri(
-                                Uri.fromFile(oldFile).toString(),
-                                Uri.fromFile(renamed).toString()
+                        val safPair = if (!oldFile.canWrite()) {
+                            SafDocumentUtils.resolveDocumentInTrees(context, oldFile.absolutePath, preferredSaf)
+                        } else null
+                        if (safPair != null) {
+                            SafDocumentUtils.renameDocument(context, safPair.first, safPair.second, safe)
+                                ?: error("SAF rename failed")
+                            runCatching {
+                                MediaScannerConnection.scanFile(
+                                    context,
+                                    arrayOf(oldFile.absolutePath, File(oldFile.parentFile, safe).absolutePath),
+                                    null,
+                                    null
+                                )
+                            }
+                        } else if (!oldFile.canWrite() && Build.VERSION.SDK_INT >= Build.VERSION_CODES.R && !Environment.isExternalStorageManager()) {
+                            throw SafGrantRequiredException(
+                                blockedPaths = listOf(oldFile.absolutePath),
+                                suggestedInitialUri = SafDocumentUtils.suggestInitialUriForPaths(listOf(oldFile.absolutePath)),
+                                message = "Grant folder access to rename \"${node.name}\""
                             )
+                        } else {
+                            val renamed = LocalFileOps.renameLocal(oldFile, safe)
+                            runCatching {
+                                downloadDao.updateFinalUri(
+                                    Uri.fromFile(oldFile).toString(),
+                                    Uri.fromFile(renamed).toString()
+                                )
+                            }
                         }
                     }
                     is FileNodeLocation.SafNode -> {
-                        val doc = DocumentFile.fromSingleUri(context, Uri.parse(loc.documentUri))
-                            ?: error("Unable to access SAF item")
-                        check(doc.renameTo(safe)) { "SAF rename failed" }
+                        SafDocumentUtils.renameDocument(
+                            context = context,
+                            treeUri = Uri.parse(loc.treeUri),
+                            docUri = Uri.parse(loc.documentUri),
+                            newName = safe
+                        ) ?: error("SAF rename failed")
                     }
                     is FileNodeLocation.MediaStoreItem -> {
                         val msUri = Uri.parse(loc.contentUri)
                         val backingFile = resolveMediaStoreBackingFile(msUri)
-                        if (backingFile != null && backingFile.exists() && backingFile.canWrite()) {
+                            ?: externalPathFromRelative(loc.relativePath)?.let { File(it) }
+                        val safPair = backingFile?.let {
+                            SafDocumentUtils.resolveDocumentInTrees(context, it.absolutePath, preferredSaf)
+                        }
+                        if (safPair != null) {
+                            SafDocumentUtils.renameDocument(context, safPair.first, safPair.second, safe)
+                                ?: error("SAF rename failed")
+                        } else if (backingFile != null && backingFile.exists() && backingFile.canWrite()) {
                             val renamed = LocalFileOps.renameLocal(backingFile, safe)
                             runCatching {
                                 MediaScannerConnection.scanFile(
@@ -554,8 +646,18 @@ class FileOperationsRepository @Inject constructor(
                             val values = ContentValues().apply {
                                 put(MediaStore.MediaColumns.DISPLAY_NAME, safe)
                             }
-                            check(resolver.update(msUri, values, null, null) > 0) {
-                                "MediaStore rename failed"
+                            val updated = runCatching { resolver.update(msUri, values, null, null) > 0 }.getOrDefault(false)
+                            if (!updated) {
+                                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R && !Environment.isExternalStorageManager()) {
+                                    val blockedPath = backingFile?.absolutePath
+                                        ?: getDefaultVelocityDownloadsDir().absolutePath
+                                    throw SafGrantRequiredException(
+                                        blockedPaths = listOf(blockedPath),
+                                        suggestedInitialUri = SafDocumentUtils.suggestInitialUriForPaths(listOf(blockedPath)),
+                                        message = "Grant folder access to rename \"${node.name}\""
+                                    )
+                                }
+                                error("MediaStore rename failed")
                             }
                         }
                     }
@@ -599,34 +701,131 @@ class FileOperationsRepository @Inject constructor(
 
     suspend fun deleteNodes(nodes: List<TreeNode>, permanent: Boolean = false): Result<Int> = withContext(Dispatchers.IO) {
         runCatching {
+            val preferredSaf = settingsRepository.settings.first().safTreeUri
             var deleted = 0
+            val pendingMediaUris = mutableListOf<Uri>()
+            val pendingNodes = mutableListOf<TreeNode>()
+            val stagedEntries = mutableListOf<TrashEntry>()
+            val blockedSafPaths = mutableListOf<String>()
+            var fallbackSender: IntentSender? = null
+
             for (node in nodes) {
                 when (val loc = node.location) {
                     is FileNodeLocation.LocalFile -> {
                         val file = loc.asFile()
-                        val ok = if (permanent) {
-                            LocalFileOps.deleteLocal(file)
+                        val safPair = SafDocumentUtils.resolveDocumentInTrees(context, file.absolutePath, preferredSaf)
+                        if (safPair != null) {
+                            deleteOrTrashSafDocument(
+                                treeUri = safPair.first,
+                                docUri = safPair.second,
+                                displayName = node.name,
+                                originalPath = file.absolutePath,
+                                permanent = permanent
+                            )
+                            scanDeletedPath(file.absolutePath)
+                            deleted++
                         } else {
-                            trashRepository.moveLocalToTrash(file, notifyStorage = false).isSuccess
+                            val localOk = if (permanent) {
+                                LocalFileOps.deleteLocal(file) && !file.exists()
+                            } else {
+                                file.canWrite() && trashRepository.moveLocalToTrash(file, notifyStorage = false).isSuccess && !file.exists()
+                            }
+                            if (localOk) {
+                                deleted++
+                            } else if (!file.isDirectory) {
+                                val mediaUri = findMediaCollectionUri(file.absolutePath, node.name, null)
+                                if (mediaUri != null) {
+                                    if (!permanent) {
+                                        val staged = trashRepository.stageTrashCopy(
+                                            uriString = mediaUri.toString(),
+                                            displayNameHint = node.name,
+                                            originalPathHint = file.absolutePath
+                                        ).getOrThrow()
+                                        stagedEntries.add(staged)
+                                    }
+                                    pendingMediaUris.add(mediaUri)
+                                    pendingNodes.add(node)
+                                } else {
+                                    blockedSafPaths.add(file.absolutePath)
+                                }
+                            } else {
+                                blockedSafPaths.add(file.absolutePath)
+                            }
                         }
-                        if (ok) deleted++
                     }
                     is FileNodeLocation.SafNode -> {
-                        val ok = if (permanent) {
-                            val doc = DocumentFile.fromSingleUri(context, Uri.parse(loc.documentUri))
-                            doc != null && doc.delete()
-                        } else {
-                            trashRepository.moveUriToTrash(loc.documentUri, node.name, notifyStorage = false).isSuccess
-                        }
-                        if (ok) deleted++
+                        val treeUri = Uri.parse(loc.treeUri)
+                        val docUri = Uri.parse(loc.documentUri)
+                        val localHint = resolveLocalPathForSaf(loc)
+                        deleteOrTrashSafDocument(
+                            treeUri = treeUri,
+                            docUri = docUri,
+                            displayName = node.name,
+                            originalPath = localHint,
+                            permanent = permanent
+                        )
+                        if (localHint != null) scanDeletedPath(localHint)
+                        deleted++
                     }
                     is FileNodeLocation.MediaStoreItem -> {
-                        val ok = if (permanent) {
-                            storageExporter.deleteDownloadedFile(loc.contentUri)
-                        } else {
-                            trashRepository.moveUriToTrash(loc.contentUri, node.name, notifyStorage = false).isSuccess
+                        val rawUri = Uri.parse(loc.contentUri)
+                        val backingFile = resolveMediaStoreBackingFile(rawUri)
+                            ?: externalPathFromRelative(loc.relativePath)?.let { File(it) }
+                        val safPair = backingFile?.let {
+                            SafDocumentUtils.resolveDocumentInTrees(context, it.absolutePath, preferredSaf)
                         }
-                        if (ok) deleted++
+                        if (safPair != null) {
+                            deleteOrTrashSafDocument(
+                                treeUri = safPair.first,
+                                docUri = safPair.second,
+                                displayName = node.name,
+                                originalPath = backingFile.absolutePath,
+                                permanent = permanent
+                            )
+                            runCatching { context.contentResolver.delete(rawUri, null, null) }
+                            scanDeletedPath(backingFile.absolutePath)
+                            deleted++
+                        } else {
+                            val directOk = if (permanent) {
+                                storageExporter.deleteDownloadedFile(loc.contentUri)
+                            } else {
+                                trashRepository.moveUriToTrash(loc.contentUri, node.name, notifyStorage = false).isSuccess
+                            }
+                            if (directOk) {
+                                deleted++
+                            } else {
+                                val mediaCollectionUri = findMediaCollectionUri(
+                                    backingFile?.absolutePath,
+                                    node.name,
+                                    rawUri
+                                )
+                                if (mediaCollectionUri != null) {
+                                    if (Build.VERSION.SDK_INT == Build.VERSION_CODES.Q && fallbackSender == null) {
+                                        runCatching {
+                                            context.contentResolver.delete(mediaCollectionUri, null, null)
+                                        }.onFailure { err ->
+                                            if (err is RecoverableSecurityException) {
+                                                fallbackSender = err.userAction.actionIntent.intentSender
+                                            }
+                                        }
+                                    }
+                                    if (!permanent) {
+                                        val staged = trashRepository.stageTrashCopy(
+                                            uriString = mediaCollectionUri.toString(),
+                                            displayNameHint = node.name,
+                                            originalPathHint = backingFile?.absolutePath
+                                        ).getOrThrow()
+                                        stagedEntries.add(staged)
+                                    }
+                                    pendingMediaUris.add(mediaCollectionUri)
+                                    pendingNodes.add(node)
+                                } else {
+                                    blockedSafPaths.add(
+                                        backingFile?.absolutePath ?: getDefaultVelocityDownloadsDir().absolutePath
+                                    )
+                                }
+                            }
+                        }
                     }
                     else -> Unit
                 }
@@ -634,8 +833,158 @@ class FileOperationsRepository @Inject constructor(
             if (deleted > 0) {
                 storageExporter.notifyStorageChanged()
             }
+            if (blockedSafPaths.isNotEmpty()) {
+                trashRepository.discardStagedTrashEntries(stagedEntries)
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R && !Environment.isExternalStorageManager()) {
+                    throw SafGrantRequiredException(
+                        blockedPaths = blockedSafPaths,
+                        suggestedInitialUri = SafDocumentUtils.suggestInitialUriForPaths(blockedSafPaths),
+                        deletedSoFar = deleted,
+                        message = "Grant folder access to delete existing files/folders in Scoped Storage"
+                    )
+                } else {
+                    error("Permission denied deleting ${File(blockedSafPaths.first()).name}")
+                }
+            }
+            if (pendingMediaUris.isNotEmpty()) {
+                val sender = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                    runCatching {
+                        MediaStore.createDeleteRequest(context.contentResolver, pendingMediaUris).intentSender
+                    }.getOrNull()
+                } else {
+                    fallbackSender
+                }
+                if (sender != null) {
+                    throw MediaStoreApprovalException(
+                        intentSender = sender,
+                        pendingCount = pendingMediaUris.size,
+                        permanent = permanent,
+                        deletedSoFar = deleted,
+                        stagedTrashEntries = stagedEntries
+                    )
+                } else {
+                    trashRepository.discardStagedTrashEntries(stagedEntries)
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R && !Environment.isExternalStorageManager()) {
+                        val hintPaths = pendingNodes.mapNotNull { n ->
+                            (n.location as? FileNodeLocation.LocalFile)?.path
+                                ?: (n.location as? FileNodeLocation.MediaStoreItem)?.relativePath?.let {
+                                    externalPathFromRelative(it)
+                                }
+                        }.ifEmpty { listOf(getDefaultVelocityDownloadsDir().absolutePath) }
+                        throw SafGrantRequiredException(
+                            blockedPaths = hintPaths,
+                            suggestedInitialUri = SafDocumentUtils.suggestInitialUriForPaths(hintPaths),
+                            deletedSoFar = deleted,
+                            message = "Grant folder access to delete existing files/folders"
+                        )
+                    } else if (deleted == 0) {
+                        error("Android Scoped Storage blocks modifying existing files outside SAF")
+                    }
+                }
+            }
             deleted
         }.onFailure { if (it is CancellationException) throw it }
+    }
+
+    private suspend fun deleteOrTrashSafDocument(
+        treeUri: Uri,
+        docUri: Uri,
+        displayName: String,
+        originalPath: String?,
+        permanent: Boolean
+    ) {
+        if (permanent) {
+            check(SafDocumentUtils.deleteDocument(context, treeUri, docUri)) {
+                "Unable to delete \"$displayName\""
+            }
+        } else {
+            trashRepository.moveSafToTrash(
+                treeUri = treeUri,
+                docUri = docUri,
+                displayNameHint = displayName,
+                originalPathHint = originalPath,
+                notifyStorage = false
+            ).getOrThrow()
+        }
+    }
+
+    private fun scanDeletedPath(path: String) {
+        runCatching {
+            MediaScannerConnection.scanFile(context, arrayOf(path), null, null)
+        }
+    }
+
+    private fun resolveLocalPathForSaf(loc: FileNodeLocation.SafNode): String? {
+        val docUri = runCatching { Uri.parse(loc.documentUri) }.getOrNull() ?: return null
+        val docId = runCatching {
+            if (DocumentsContract.isDocumentUri(context, docUri)) {
+                DocumentsContract.getDocumentId(docUri)
+            } else {
+                DocumentsContract.getTreeDocumentId(Uri.parse(loc.treeUri))
+            }
+        }.getOrNull() ?: return null
+        if (!docId.startsWith("primary:", ignoreCase = true)) return null
+        val rel = docId.substringAfter(':').trim('/')
+        @Suppress("DEPRECATION")
+        val extRoot = Environment.getExternalStorageDirectory()
+        return if (rel.isEmpty()) extRoot.absolutePath else File(extRoot, rel).absolutePath
+    }
+
+    private fun externalPathFromRelative(relativePath: String?): String? {
+        val clean = relativePath?.trim()?.trim('/') ?: return null
+        if (clean.isEmpty()) return null
+        @Suppress("DEPRECATION")
+        return File(Environment.getExternalStorageDirectory(), clean).absolutePath
+    }
+
+    suspend fun finalizeStagedTrash(entries: List<TrashEntry>, approved: Boolean) {
+        if (approved) {
+            trashRepository.commitStagedTrashEntries(entries)
+        } else {
+            trashRepository.discardStagedTrashEntries(entries)
+        }
+    }
+
+    private fun findMediaCollectionUri(
+        filePath: String?,
+        displayName: String,
+        fallbackUri: Uri?
+    ): Uri? {
+        if (fallbackUri != null && fallbackUri.scheme == "content" && fallbackUri.authority == MediaStore.AUTHORITY) {
+            val s = fallbackUri.toString()
+            if (s.contains("/video/") || s.contains("/audio/") || s.contains("/images/")) {
+                return fallbackUri
+            }
+        }
+        val mediaCollections = listOf(
+            MediaStore.Video.Media.EXTERNAL_CONTENT_URI,
+            MediaStore.Audio.Media.EXTERNAL_CONTENT_URI,
+            MediaStore.Images.Media.EXTERNAL_CONTENT_URI
+        )
+        for (collection in mediaCollections) {
+            val found = runCatching {
+                val selection = if (!filePath.isNullOrBlank()) {
+                    "${MediaStore.MediaColumns.DATA} = ?"
+                } else {
+                    "${MediaStore.MediaColumns.DISPLAY_NAME} = ?"
+                }
+                val args = arrayOf(filePath?.takeIf { it.isNotBlank() } ?: displayName)
+                context.contentResolver.query(
+                    collection,
+                    arrayOf(MediaStore.MediaColumns._ID),
+                    selection,
+                    args,
+                    null
+                )?.use { cursor ->
+                    if (cursor.moveToFirst()) {
+                        val id = cursor.getLong(cursor.getColumnIndexOrThrow(MediaStore.MediaColumns._ID))
+                        ContentUris.withAppendedId(collection, id)
+                    } else null
+                }
+            }.getOrNull()
+            if (found != null) return found
+        }
+        return null
     }
 
     suspend fun copyOrMove(
@@ -707,13 +1056,14 @@ class FileOperationsRepository @Inject constructor(
             }
             is FileNodeLocation.SafNode -> {
                 val target = uniqueLocalFile(destDir, sanitizeSegment(src.name).ifBlank { "item" })
-                val doc = DocumentFile.fromTreeUri(context, Uri.parse(loc.documentUri))
-                    ?: DocumentFile.fromSingleUri(context, Uri.parse(loc.documentUri))
+                val treeUri = Uri.parse(loc.treeUri)
+                val docUri = SafDocumentUtils.effectiveDocumentUri(context, treeUri, Uri.parse(loc.documentUri))
+                val info = SafDocumentUtils.queryDocumentInfo(context, docUri)
                 try {
-                    if (doc != null && doc.isDirectory) {
-                        copySafDirToLocal(doc, target)
+                    if (info?.isDirectory == true) {
+                        SafDocumentUtils.copyDocumentTreeToLocal(context, treeUri, docUri, target)
                     } else {
-                        context.contentResolver.openInputStream(Uri.parse(loc.documentUri))?.use { input ->
+                        context.contentResolver.openInputStream(docUri)?.use { input ->
                             FileOutputStream(target).use { out -> input.copyTo(out, 64 * 1024) }
                         } ?: error("Unable to read SAF file ${src.name}")
                     }
@@ -723,7 +1073,7 @@ class FileOperationsRepository @Inject constructor(
                 }
                 if (isMove) {
                     downloadDao.updateFinalUri(loc.documentUri, Uri.fromFile(target).toString())
-                    deleteNodes(listOf(src))
+                    deleteNodes(listOf(src)).getOrThrow()
                 }
             }
             is FileNodeLocation.ArchiveEntry -> {
@@ -748,25 +1098,37 @@ class FileOperationsRepository @Inject constructor(
         destDir: DocumentFile,
         isMove: Boolean
     ) {
+        val destTreeUri = Uri.parse(destLocation.treeUri)
+        val destParentUri = SafDocumentUtils.effectiveDocumentUri(
+            context,
+            destTreeUri,
+            Uri.parse(destLocation.documentUri)
+        )
+        val mimeGuesser = { name: String -> FileTypeClassifier.guessMimeType(name) }
         when (val loc = src.location) {
             is FileNodeLocation.LocalFile -> {
-                copyLocalToSaf(loc.asFile(), destDir)
-                if (isMove) deleteNodes(listOf(src))
+                SafDocumentUtils.copyLocalToSaf(context, loc.asFile(), destTreeUri, destParentUri, mimeGuesser)
+                if (isMove) deleteNodes(listOf(src)).getOrThrow()
             }
             is FileNodeLocation.MediaStoreItem -> {
-                val target = destDir.createFile(src.mimeType, src.name)
-                    ?: error("Cannot create SAF file ${src.name}")
+                val createdUri = SafDocumentUtils.createFile(
+                    context = context,
+                    treeUri = destTreeUri,
+                    parentDocUri = destParentUri,
+                    mimeType = src.mimeType,
+                    displayName = src.name
+                ) ?: error("Cannot create SAF file ${src.name}")
                 try {
                     context.contentResolver.openInputStream(Uri.parse(loc.contentUri))?.use { input ->
-                        context.contentResolver.openOutputStream(target.uri)?.use { out ->
+                        context.contentResolver.openOutputStream(createdUri)?.use { out ->
                             input.copyTo(out, 64 * 1024)
                         } ?: error("Cannot write SAF file")
                     } ?: error("Cannot read source")
                 } catch (t: Throwable) {
-                    runCatching { target.delete() }
+                    runCatching { SafDocumentUtils.deleteDocument(context, destTreeUri, createdUri) }
                     throw t
                 }
-                if (isMove) deleteNodes(listOf(src))
+                if (isMove) deleteNodes(listOf(src)).getOrThrow()
             }
             is FileNodeLocation.SafNode -> {
                 if (src.isDirectory) {
@@ -779,17 +1141,28 @@ class FileOperationsRepository @Inject constructor(
                         "Cannot ${if (isMove) "move" else "copy"} folder \"${src.name}\" into itself or a subfolder"
                     }
                 }
-                val srcDoc = DocumentFile.fromTreeUri(context, Uri.parse(loc.documentUri))
-                    ?: DocumentFile.fromSingleUri(context, Uri.parse(loc.documentUri))
-                    ?: error("Cannot access SAF source")
-                copySafToSaf(srcDoc, destDir)
-                if (isMove) deleteNodes(listOf(src))
+                SafDocumentUtils.copySafToSaf(
+                    context = context,
+                    srcTreeUri = Uri.parse(loc.treeUri),
+                    srcDocUri = Uri.parse(loc.documentUri),
+                    destTreeUri = destTreeUri,
+                    destParentDocUri = destParentUri,
+                    mimeGuesser = mimeGuesser
+                )
+                if (isMove) deleteNodes(listOf(src)).getOrThrow()
             }
             is FileNodeLocation.ArchiveEntry -> {
                 val prepared = prepareForViewer(src).getOrThrow()
                 val local = prepared.localFile ?: error("Cannot read archive entry")
                 try {
-                    copyLocalToSaf(local, destDir, overrideName = src.name)
+                    SafDocumentUtils.copyLocalToSaf(
+                        context = context,
+                        src = local,
+                        destTreeUri = destTreeUri,
+                        destParentDocUri = destParentUri,
+                        mimeGuesser = mimeGuesser,
+                        overrideName = src.name
+                    )
                 } finally {
                     if (prepared.isTempFile) local.delete()
                 }
@@ -826,11 +1199,12 @@ class FileOperationsRepository @Inject constructor(
                         password
                     ).getOrThrow()
                     val files = tempOut.walkTopDown().filter { it.isFile }.toList()
+                    val safTree = settingsRepository.settings.first().safTreeUri
                     val exportedUri = storageExporter.exportMultipleToDestination(
                         stagingFiles = files,
                         stagingRoot = tempOut,
                         folderName = folderName,
-                        safTreeUri = null
+                        safTreeUri = safTree
                     ).getOrThrow()
                     "Extracted $count files ($exportedUri)"
                 } finally {
@@ -919,11 +1293,47 @@ class FileOperationsRepository @Inject constructor(
         withContext(Dispatchers.IO) {
             runCatching {
                 when (location) {
-                    is FileNodeLocation.LocalFile -> LocalFileOps.analyzeLocalDiskMap(location.asFile())
-                    else -> error("Disk Map supports local storage folders")
+                    is FileNodeLocation.LocalFile -> {
+                        val file = location.asFile()
+                        val preferredSaf = settingsRepository.settings.first().safTreeUri
+                        val safPair = SafDocumentUtils.resolveDocumentInTrees(context, file.absolutePath, preferredSaf)
+                        if (safPair != null && !file.canRead()) {
+                            analyzeSafDiskMap(safPair.first, safPair.second)
+                        } else {
+                            LocalFileOps.analyzeLocalDiskMap(file)
+                        }
+                    }
+                    is FileNodeLocation.SafNode -> {
+                        analyzeSafDiskMap(Uri.parse(location.treeUri), Uri.parse(location.documentUri))
+                    }
+                    else -> error("Disk Map supports local or SAF folders")
                 }
             }
         }
+
+    private fun analyzeSafDiskMap(treeUri: Uri, dirDocUri: Uri): List<DiskMapSegment> {
+        val children = SafDocumentUtils.queryChildDocuments(context, treeUri, dirDocUri)
+            .filterNot { it.displayName == ".velocity_trash" }
+        val entries = children.map { child ->
+            val size = if (child.isDirectory) {
+                SafDocumentUtils.estimateTreeSizeBytes(context, treeUri, child.documentUri)
+            } else {
+                child.sizeBytes.coerceAtLeast(0L)
+            }
+            Triple(child, size, child.isDirectory)
+        }.sortedByDescending { it.second }.take(60)
+        val total = entries.sumOf { it.second }.coerceAtLeast(1L)
+        return entries.map { (child, size, isDir) ->
+            DiskMapSegment(
+                name = child.displayName,
+                path = child.documentUri.toString(),
+                sizeBytes = size,
+                isDirectory = isDir,
+                category = FileTypeClassifier.classify(child.displayName, isDir, child.mimeType),
+                fraction = (size.toFloat() / total.toFloat()).coerceIn(0f, 1f)
+            )
+        }
+    }
 
     fun openPreparedStream(target: PreparedViewerTarget): InputStream {
         target.localFile?.let { return FileInputStream(it) }
@@ -938,73 +1348,6 @@ class FileOperationsRepository @Inject constructor(
             Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS),
             "Velocity"
         )
-    }
-
-    private fun copySafDirToLocal(srcDir: DocumentFile, dstDir: File) {
-        dstDir.mkdirs()
-        for (child in srcDir.listFiles()) {
-            val rawName = child.name ?: continue
-            val name = sanitizeSegment(rawName)
-            if (name.isBlank() || name == "." || name == "..") continue
-            if (child.isDirectory) {
-                copySafDirToLocal(child, File(dstDir, name))
-            } else {
-                val outFile = uniqueLocalFile(dstDir, name)
-                try {
-                    context.contentResolver.openInputStream(child.uri)?.use { input ->
-                        FileOutputStream(outFile).use { out -> input.copyTo(out, 64 * 1024) }
-                    } ?: error("Unable to read SAF file $name")
-                } catch (t: Throwable) {
-                    runCatching { outFile.delete() }
-                    throw t
-                }
-            }
-        }
-    }
-
-    private fun copyLocalToSaf(src: File, destParent: DocumentFile, overrideName: String? = null) {
-        val name = overrideName ?: src.name
-        if (src.isDirectory) {
-            val subDir = destParent.findFile(name)?.takeIf { it.isDirectory }
-                ?: destParent.createDirectory(name)
-                ?: error("Cannot create SAF directory $name")
-            src.listFiles()?.forEach { child -> copyLocalToSaf(child, subDir) }
-        } else {
-            val mime = FileTypeClassifier.guessMimeType(name)
-            val created = destParent.createFile(mime, name)
-                ?: error("Cannot create SAF file $name")
-            try {
-                context.contentResolver.openOutputStream(created.uri)?.use { out ->
-                    FileInputStream(src).use { input -> input.copyTo(out, 64 * 1024) }
-                } ?: error("Cannot write SAF file $name")
-            } catch (t: Throwable) {
-                runCatching { created.delete() }
-                throw t
-            }
-        }
-    }
-
-    private fun copySafToSaf(src: DocumentFile, destParent: DocumentFile) {
-        val name = src.name ?: "item"
-        if (src.isDirectory) {
-            val subDir = destParent.findFile(name)?.takeIf { it.isDirectory }
-                ?: destParent.createDirectory(name)
-                ?: error("Cannot create SAF directory $name")
-            src.listFiles().forEach { child -> copySafToSaf(child, subDir) }
-        } else {
-            val mime = FileTypeClassifier.guessMimeType(name)
-            val created = destParent.createFile(mime, name) ?: error("Cannot create SAF file $name")
-            try {
-                context.contentResolver.openInputStream(src.uri)?.use { input ->
-                    context.contentResolver.openOutputStream(created.uri)?.use { out ->
-                        input.copyTo(out, 64 * 1024)
-                    } ?: error("Cannot write SAF file $name")
-                } ?: error("Cannot read SAF file $name")
-            } catch (t: Throwable) {
-                runCatching { created.delete() }
-                throw t
-            }
-        }
     }
 
     private fun uniqueLocalFile(dir: File, name: String): File = LocalFileOps.uniqueLocalFile(dir, name)
@@ -1028,3 +1371,18 @@ class FileOperationsRepository @Inject constructor(
         }
     }
 }
+
+class MediaStoreApprovalException(
+    val intentSender: IntentSender,
+    val pendingCount: Int,
+    val permanent: Boolean,
+    val deletedSoFar: Int,
+    val stagedTrashEntries: List<TrashEntry>
+) : Exception("System confirmation required to delete $pendingCount item(s)")
+
+class SafGrantRequiredException(
+    val blockedPaths: List<String>,
+    val suggestedInitialUri: Uri,
+    val deletedSoFar: Int = 0,
+    message: String = "Folder access permission required"
+) : Exception(message)

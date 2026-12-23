@@ -325,7 +325,7 @@ fun SegmentedSplitProgressBar(
         if (partsProgress.isNullOrBlank()) {
             emptyList()
         } else {
-            partsProgress.split(",")
+            val parsed = partsProgress.split(",")
                 .mapNotNull { raw ->
                     val token = raw.trim()
                     if (token.isEmpty()) return@mapNotNull null
@@ -339,10 +339,40 @@ fun SegmentedSplitProgressBar(
                         "D" to value.safeFraction()
                     }
                 }
+            if (parsed.size <= 16) {
+                parsed
+            } else {
+                val maxBuckets = 16
+                buildList(maxBuckets) {
+                    for (b in 0 until maxBuckets) {
+                        val startIdx = (b * parsed.size) / maxBuckets
+                        val endIdx = ((b + 1) * parsed.size) / maxBuckets
+                        val group = parsed.subList(startIdx, endIdx)
+                        val avg = (group.sumOf { it.second.toDouble() } / group.size).toFloat().safeFraction()
+                        var cWeight = 0f
+                        var wWeight = 0f
+                        for ((tag, frac) in group) {
+                            val weight = if (frac > 0f) frac else 0.1f
+                            when (tag) {
+                                "C" -> cWeight += weight
+                                "W" -> wWeight += weight
+                            }
+                        }
+                        val dominantTag = when {
+                            cWeight > wWeight -> "C"
+                            wWeight > 0f -> "W"
+                            cWeight > 0f -> "C"
+                            else -> group.first().first
+                        }
+                        add(dominantTag to avg)
+                    }
+                }
+            }
         }
     }
 
     val barShape = RoundedCornerShape(4.dp)
+    val segShape = RoundedCornerShape(3.dp)
 
     if (segments.isEmpty()) {
         Box(
@@ -366,7 +396,7 @@ fun SegmentedSplitProgressBar(
                 .fillMaxWidth()
                 .height(6.dp)
                 .clip(barShape),
-            horizontalArrangement = Arrangement.spacedBy(2.dp)
+            horizontalArrangement = Arrangement.spacedBy(if (segments.size > 12) 1.5.dp else 2.dp)
         ) {
             segments.forEach { (tag, fraction) ->
                 val segmentColor = when (tag) {
@@ -378,15 +408,15 @@ fun SegmentedSplitProgressBar(
                     modifier = Modifier
                         .weight(1f)
                         .fillMaxHeight()
-                        .clip(barShape)
-                        .background(ObsidianColors.SubtleSurface, barShape)
+                        .clip(segShape)
+                        .background(ObsidianColors.SubtleSurface, segShape)
                 ) {
                     Box(
                         modifier = Modifier
                             .fillMaxWidth(fraction)
                             .fillMaxHeight()
-                            .clip(barShape)
-                            .background(segmentColor, barShape)
+                            .clip(segShape)
+                            .background(segmentColor, segShape)
                     )
                 }
             }

@@ -1,9 +1,9 @@
-name: Build & Release Full APKs
+name: Build & Release Play Bundle
 
 on:
   push:
     tags:
-      - 'v*'
+      - 'v*-play'
   workflow_dispatch:
 
 jobs:
@@ -49,19 +49,20 @@ jobs:
           fi
 
       - name: Run all unit tests
-        run: ./gradlew testDebugUnitTest testFullDebugUnitTest --stacktrace
+        run: ./gradlew testDebugUnitTest --stacktrace
 
-      - name: Build Full Release APKs
+      - name: Build Play Release AAB and APK
         env:
           KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
           KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
           KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
-        run: ./gradlew assembleFullRelease --stacktrace
+        run: ./gradlew bundleRelease assembleRelease --stacktrace
 
       - name: Verify APK signatures & generate SHA-256 checksums
         run: |
           mkdir -p release-artifacts
-          cp app/build/outputs/apk/full/release/*.apk release-artifacts/
+          cp app/build/outputs/apk/release/*.apk release-artifacts/
+          cp app/build/outputs/bundle/release/*.aab release-artifacts/
           if [ -n "${KEYSTORE_FILE:-}" ] && [ -d "${ANDROID_HOME:-}/build-tools" ]; then
             APKSIGNER="$(find "$ANDROID_HOME/build-tools" -name apksigner | sort -V | tail -n 1)"
             if [ -n "$APKSIGNER" ]; then
@@ -71,12 +72,12 @@ jobs:
               done
             fi
           fi
-          (cd release-artifacts && sha256sum *.apk > SHA256SUMS.txt)
+          (cd release-artifacts && sha256sum *.apk *.aab > SHA256SUMS.txt)
 
       - name: Upload workflow artifacts
         uses: actions/upload-artifact@v4
         with:
-          name: velocity-full-release-apks
+          name: velocity-play-release-artifacts
           path: release-artifacts/
 
       - name: Publish GitHub Release
@@ -84,6 +85,7 @@ jobs:
         uses: softprops/action-gh-release@v2
         with:
           files: |
+            release-artifacts/*.aab
             release-artifacts/*.apk
             release-artifacts/SHA256SUMS.txt
           generate_release_notes: true

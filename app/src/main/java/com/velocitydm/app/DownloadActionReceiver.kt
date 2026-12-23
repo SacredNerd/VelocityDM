@@ -8,7 +8,7 @@ import com.velocitydm.core.storage.model.DownloadSourceType
 import com.velocitydm.engine.aria2.DownloadCoordinator
 import com.velocitydm.engine.aria2.DownloadNotificationContract
 import com.velocitydm.engine.aria2.DownloadNotificationManager
-import com.velocitydm.engine.ytdlp.YtDlpExtractor
+import com.velocitydm.engine.aria2.HlsStreamDownloader
 import dagger.hilt.android.AndroidEntryPoint
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
@@ -22,7 +22,7 @@ class DownloadActionReceiver : BroadcastReceiver() {
 
     @Inject lateinit var downloadDao: DownloadDao
     @Inject lateinit var downloadCoordinator: DownloadCoordinator
-    @Inject lateinit var ytDlpExtractor: YtDlpExtractor
+    @Inject lateinit var hlsStreamDownloader: HlsStreamDownloader
     @Inject lateinit var notificationManager: DownloadNotificationManager
 
     override fun onReceive(context: Context, intent: Intent) {
@@ -43,7 +43,7 @@ class DownloadActionReceiver : BroadcastReceiver() {
                     DownloadNotificationContract.ACTION_RESUME -> {
                         if (entity != null) {
                             if (entity.sourceType == DownloadSourceType.SOCIAL_MEDIA) {
-                                ytDlpExtractor.retryEntity(entity)
+                                hlsStreamDownloader.resumeEntity(entity)
                             } else {
                                 downloadCoordinator.resume(entity)
                             }
@@ -52,7 +52,7 @@ class DownloadActionReceiver : BroadcastReceiver() {
                     DownloadNotificationContract.ACTION_CANCEL -> {
                         if (entity != null) {
                             if (entity.sourceType == DownloadSourceType.SOCIAL_MEDIA) {
-                                ytDlpExtractor.cancel(entity.id)
+                                hlsStreamDownloader.cancel(entity.id)
                             } else {
                                 downloadCoordinator.delete(entity)
                             }

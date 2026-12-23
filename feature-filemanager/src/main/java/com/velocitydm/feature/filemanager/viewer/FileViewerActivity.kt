@@ -9,7 +9,9 @@ import android.os.Bundle
 import android.provider.MediaStore
 import android.widget.Toast
 import androidx.activity.ComponentActivity
+import androidx.activity.SystemBarStyle
 import androidx.activity.compose.setContent
+import androidx.activity.enableEdgeToEdge
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
@@ -21,13 +23,21 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.WindowInsetsSides
+import androidx.compose.foundation.layout.displayCutout
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.navigationBars
+import androidx.compose.foundation.layout.only
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.layout.statusBarsPadding
+import androidx.compose.foundation.layout.statusBars
+import androidx.compose.foundation.layout.union
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
@@ -47,6 +57,7 @@ import androidx.compose.material.icons.filled.ScreenRotation
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.Scaffold
@@ -115,6 +126,10 @@ class FileViewerActivity : ComponentActivity() {
     )
 
     override fun onCreate(savedInstanceState: Bundle?) {
+        enableEdgeToEdge(
+            statusBarStyle = SystemBarStyle.dark(android.graphics.Color.TRANSPARENT),
+            navigationBarStyle = SystemBarStyle.dark(android.graphics.Color.TRANSPARENT)
+        )
         super.onCreate(savedInstanceState)
         if (!applyViewerIntent(intent)) {
             finish()
@@ -396,7 +411,7 @@ private fun FullscreenSystemBarsEffect(isFullscreen: Boolean) {
     val activity = remember(context) { context.findHostActivity() }
     LaunchedEffect(activity, isFullscreen) {
         val window = activity?.window ?: return@LaunchedEffect
-        WindowCompat.setDecorFitsSystemWindows(window, !isFullscreen)
+        WindowCompat.setDecorFitsSystemWindows(window, false)
         val controller = WindowInsetsControllerCompat(window, window.decorView)
         controller.systemBarsBehavior =
             WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
@@ -409,7 +424,7 @@ private fun FullscreenSystemBarsEffect(isFullscreen: Boolean) {
     DisposableEffect(activity) {
         onDispose {
             val window = activity?.window ?: return@onDispose
-            WindowCompat.setDecorFitsSystemWindows(window, true)
+            WindowCompat.setDecorFitsSystemWindows(window, false)
             WindowInsetsControllerCompat(window, window.decorView)
                 .show(WindowInsetsCompat.Type.systemBars())
         }
@@ -492,7 +507,11 @@ private fun FileViewerScreen(
                     modifier = Modifier
                         .fillMaxWidth()
                         .background(ObsidianColors.Background.copy(alpha = 0.64f))
-                        .statusBarsPadding()
+                        .windowInsetsPadding(
+                            WindowInsets.statusBars
+                                .union(WindowInsets.displayCutout)
+                                .union(WindowInsets.navigationBars.only(WindowInsetsSides.Horizontal))
+                        )
                         .padding(horizontal = 10.dp, vertical = 8.dp),
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(8.dp)
@@ -813,7 +832,9 @@ private fun FileViewerScreen(
                     modifier = Modifier
                         .fillMaxWidth()
                         .background(ObsidianColors.Background.copy(alpha = 0.64f))
-                        .statusBarsPadding()
+                        .windowInsetsPadding(
+                            WindowInsets.safeDrawing.only(WindowInsetsSides.Top + WindowInsetsSides.Horizontal)
+                        )
                         .padding(horizontal = 10.dp, vertical = 8.dp),
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(8.dp)
@@ -957,16 +978,21 @@ private fun FileViewerScreen(
         ) {
             if (!isPdfFullscreen) {
                 // Music-style Hero Header for PDF reader
-                Row(
+                Column(
                     modifier = Modifier
                         .fillMaxWidth()
                         .background(ObsidianColors.ElevatedCard)
-                        .border(1.dp, ObsidianColors.HairlineBorder)
-                        .statusBarsPadding()
-                        .padding(horizontal = 10.dp, vertical = 8.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .windowInsetsPadding(
+                                WindowInsets.safeDrawing.only(WindowInsetsSides.Top + WindowInsetsSides.Horizontal)
+                            )
+                            .padding(horizontal = 10.dp, vertical = 8.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
                     IconButton(
                         onClick = onBack,
                         modifier = Modifier.size(36.dp)
@@ -1084,13 +1110,15 @@ private fun FileViewerScreen(
                                         style = NeoPopTypography.LabelUppercase.copy(color = ObsidianColors.OffWhite)
                                     )
                                 },
-                                onClick = {
-                                    pdfMenuExpanded = false
-                                    onOpenWithExternal(primaryItem)
-                                }
-                            )
+                                    onClick = {
+                                        pdfMenuExpanded = false
+                                        onOpenWithExternal(primaryItem)
+                                    }
+                                )
+                            }
                         }
                     }
+                    HorizontalDivider(color = ObsidianColors.HairlineBorder, thickness = 1.dp)
                 }
             }
 
@@ -1117,18 +1145,27 @@ private fun FileViewerScreen(
         return
     }
 
+    FullscreenSystemBarsEffect(isFullscreen = false)
+
     Scaffold(
         containerColor = ObsidianColors.Background,
+        contentWindowInsets = WindowInsets.safeDrawing.only(WindowInsetsSides.Bottom + WindowInsetsSides.Horizontal),
         topBar = {
-            Row(
+            Column(
                 modifier = Modifier
                     .fillMaxWidth()
                     .background(ObsidianColors.ElevatedCard)
-                    .border(1.dp, ObsidianColors.HairlineBorder)
-                    .padding(horizontal = 10.dp, vertical = 8.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(8.dp)
             ) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .windowInsetsPadding(
+                            WindowInsets.safeDrawing.only(WindowInsetsSides.Top + WindowInsetsSides.Horizontal)
+                        )
+                        .padding(horizontal = 10.dp, vertical = 8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
                 // Borderless back button matching Music player hero section
                 IconButton(
                     onClick = onBack,
@@ -1271,6 +1308,8 @@ private fun FileViewerScreen(
                         )
                     }
                 }
+                }
+                HorizontalDivider(color = ObsidianColors.HairlineBorder, thickness = 1.dp)
             }
         }
     ) { innerPadding ->

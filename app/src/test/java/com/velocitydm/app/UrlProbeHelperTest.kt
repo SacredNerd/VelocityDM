@@ -77,10 +77,10 @@ class UrlProbeHelperTest {
     }
 
     @Test
-    fun `isSocialMediaUrl and isMagnetOrTorrent match expected domains and schemes`() {
-        assertTrue(helper.isSocialMediaUrl("https://www.youtube.com/watch?v=dQw4w9WgXcQ"))
-        assertTrue(helper.isSocialMediaUrl("https://youtu.be/dQw4w9WgXcQ"))
-        assertTrue(helper.isSocialMediaUrl("https://x.com/user/status/123"))
+    fun `isSocialMediaUrl returns false on Play Store build and isMagnetOrTorrent matches expected schemes`() {
+        assertFalse(helper.isSocialMediaUrl("https://www.youtube.com/watch?v=dQw4w9WgXcQ"))
+        assertFalse(helper.isSocialMediaUrl("https://youtu.be/dQw4w9WgXcQ"))
+        assertFalse(helper.isSocialMediaUrl("https://x.com/user/status/123"))
         assertFalse(helper.isSocialMediaUrl("https://notyoutube.com/watch?v=123"))
         assertFalse(helper.isSocialMediaUrl("https://cdn.example.com/video.mp4"))
 

@@ -89,6 +89,7 @@ class DownloadForegroundService : Service() {
     @Inject lateinit var torrentNetMergeRelay: TorrentNetMergeRelay
     @Inject lateinit var networkMonitor: NetworkMonitor
     @Inject lateinit var multiPartHttpEngine: MultiPartHttpEngine
+    @Inject lateinit var hlsStreamDownloader: HlsStreamDownloader
     @Inject lateinit var notificationManager: DownloadNotificationManager
     @Inject lateinit var downloadCoordinatorLazy: Lazy<DownloadCoordinator>
     @Inject lateinit var socialDownloadControl: SocialDownloadControl
@@ -143,6 +144,7 @@ class DownloadForegroundService : Service() {
                             settings.globalSpeedLimitKbps
                         )
                         multiPartHttpEngine.setGlobalSpeedLimitKbps(settings.globalSpeedLimitKbps)
+                        hlsStreamDownloader.setGlobalSpeedLimitKbps(settings.globalSpeedLimitKbps)
                         DownloadScheduleManager.syncAlarm(this@DownloadForegroundService, settings)
                         if (!aria2AlreadyRunning) {
                             delay(400)
@@ -565,14 +567,14 @@ class DownloadForegroundService : Service() {
                         turboMergeEnabled = currentSettings.turboMergeEnabled
                     )
                     newlyCompletedEntities.forEach { notificationManager.showCompletedNotification(it) }
-                } else if (multiPartHttpEngine.hasPendingWork()) {
+                } else if (multiPartHttpEngine.hasPendingWork() || hlsStreamDownloader.hasPendingWork()) {
                     idleTicks = 0
                     newlyCompletedEntities.forEach { notificationManager.showCompletedNotification(it) }
                 } else {
                     idleTicks++
                     if (hadActiveDownloads || newlyCompletedEntities.isNotEmpty() || idleTicks > 5) {
                         val stoppedForeground = synchronized(serviceLock) {
-                            if (loopStartId == lastStartId && !multiPartHttpEngine.hasPendingWork()) {
+                            if (loopStartId == lastStartId && !multiPartHttpEngine.hasPendingWork() && !hlsStreamDownloader.hasPendingWork()) {
                                 if (isInForeground) {
                                     stopForeground(STOP_FOREGROUND_REMOVE)
                                     isInForeground = false
@@ -639,7 +641,8 @@ class DownloadForegroundService : Service() {
                     row.status == DownloadStatus.QUEUED &&
                         (DownloadScheduleHelper.isScheduledForWindow(row.headersJson) ||
                             DownloadScheduleHelper.isPausedBySchedule(row.headersJson)) &&
-                        !multiPartHttpEngine.isSessionActive(row.id)
+                        !multiPartHttpEngine.isSessionActive(row.id) &&
+                        !hlsStreamDownloader.isSessionActive(row.id)
                 }.forEach { scheduled ->
                     val cleanedHeaders = DownloadScheduleHelper.withFlag(
                         scheduled.headersJson,

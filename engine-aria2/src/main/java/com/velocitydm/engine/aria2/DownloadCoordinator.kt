@@ -55,6 +55,7 @@ class DownloadCoordinator @Inject constructor(
     private val torrentNetMergeRelay: TorrentNetMergeRelay,
     private val networkMonitor: NetworkMonitor,
     private val multiPartHttpEngine: MultiPartHttpEngine,
+    private val hlsStreamDownloader: HlsStreamDownloader,
     private val notificationManager: DownloadNotificationManager
 ) {
     companion object {
@@ -202,12 +203,19 @@ class DownloadCoordinator @Inject constructor(
         }
     }
 
+    private fun isHlsUrl(url: String): Boolean =
+        url.substringBefore('#').substringBefore('?').lowercase().endsWith(".m3u8")
+
     suspend fun pause(entity: DownloadEntity) {
         val current = downloadDao.getById(entity.id) ?: entity
         if (current.status == DownloadStatus.COMPLETED) return
         val gid = current.gid
         if (gid == null) {
-            multiPartHttpEngine.pause(current.id)
+            if (hlsStreamDownloader.isSessionActive(current.id) || isHlsUrl(current.url)) {
+                hlsStreamDownloader.pause(current.id)
+            } else {
+                multiPartHttpEngine.pause(current.id)
+            }
         } else {
             rpcClient.pause(gid)
             rpcClient.saveSession()
@@ -232,6 +240,10 @@ class DownloadCoordinator @Inject constructor(
             MagnetUtils.isMagnetUri(current.url) ||
             MagnetUtils.isTorrentUrl(current.url)
 
+        if (gid == null && !isTorrent && isHlsUrl(current.url)) {
+            hlsStreamDownloader.resumeEntity(current)
+            return
+        }
         if (gid == null && !isTorrent && multiPartHttpEngine.resume(current.id)) {
             DownloadForegroundService.start(context)
             return
@@ -471,7 +483,11 @@ class DownloadCoordinator @Inject constructor(
             MagnetUtils.isMagnetUri(current.url) ||
             MagnetUtils.isTorrentUrl(current.url)
         if (gid == null) {
-            multiPartHttpEngine.cancel(current.id)
+            if (hlsStreamDownloader.isSessionActive(current.id) || isHlsUrl(current.url)) {
+                hlsStreamDownloader.cancel(current.id)
+            } else {
+                multiPartHttpEngine.cancel(current.id)
+            }
         } else {
             rpcClient.remove(gid)
             rpcClient.saveSession()
@@ -846,6 +862,7 @@ class DownloadCoordinator @Inject constructor(
     suspend fun applyGlobalSpeedLimit(kbps: Int) = withContext(Dispatchers.IO) {
         val safeKbps = kbps.coerceAtLeast(0)
         multiPartHttpEngine.setGlobalSpeedLimitKbps(safeKbps)
+        hlsStreamDownloader.setGlobalSpeedLimitKbps(safeKbps)
         if (processManager.isRunning()) {
             rpcClient.changeGlobalOption(
                 mapOf("max-overall-download-limit" to if (safeKbps > 0) "${safeKbps}K" else "0")

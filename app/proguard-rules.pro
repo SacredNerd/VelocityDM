@@ -35,10 +35,6 @@
 }
 -keep class com.velocitydm.feature.filemanager.viewer.ViewerPayloadItem { *; }
 
-# youtubedl-android (yt-dlp + ffmpeg + aria2c wrappers)
--keep class com.yausername.youtubedl_android.** { *; }
--dontwarn com.yausername.youtubedl_android.**
-
 # Archive & Audio tag libraries (desktop / optional AWT & NIO references)
 -keep class net.lingala.zip4j.** { *; }
 -dontwarn net.lingala.zip4j.**
@@ -57,3 +53,7 @@
 -dontwarn org.conscrypt.**
 -dontwarn org.bouncycastle.**
 -dontwarn org.openjsse.**
+
+# aria2c native wrapper (references YoutubeDLException from compileOnly library)
+-keep class com.yausername.aria2c.** { *; }
+-dontwarn com.yausername.youtubedl_android.YoutubeDLException

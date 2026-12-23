@@ -55,9 +55,13 @@ class Aria2ProcessManager @Inject constructor(
 
         val basePackages = File(context.noBackupFilesDir, "youtubedl-android/packages")
         val aria2LibDir = File(basePackages, "aria2c/usr/lib")
-        // Wait briefly if cold-start extraction of youtubedl-android is still in progress
+        val aria2Zlib = File(aria2LibDir, "libz.so.1")
+        if (!aria2LibDir.exists() || !aria2Zlib.exists()) {
+            runCatching { com.yausername.aria2c.Aria2c.getInstance().init(context) }
+        }
+        // Wait briefly if extraction is still in progress
         var waitMs = 0
-        while (!aria2LibDir.exists() && waitMs < 4000) {
+        while (!aria2Zlib.exists() && waitMs < 4000) {
             try {
                 Thread.sleep(200)
             } catch (_: InterruptedException) {

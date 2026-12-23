@@ -27,14 +27,20 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.WindowInsetsSides
+import androidx.compose.foundation.layout.asPaddingValues
 import androidx.compose.foundation.layout.aspectRatio
+import androidx.compose.foundation.layout.displayCutout
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
-import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.foundation.layout.only
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
@@ -355,6 +361,12 @@ fun PdfViewerPane(
         modifier = modifier
             .fillMaxSize()
             .background(ObsidianColors.Background)
+            .then(
+                if (isFullscreen) Modifier
+                else Modifier.windowInsetsPadding(
+                    WindowInsets.safeDrawing.only(WindowInsetsSides.Bottom + WindowInsetsSides.Horizontal)
+                )
+            )
     ) {
         Column(modifier = Modifier.fillMaxSize()) {
             // Controls strip (hidden in fullscreen mode)
@@ -494,7 +506,11 @@ fun PdfViewerPane(
                                 translationY = panOffset.y
                             }
                             .padding(horizontal = if (isFullscreen) 0.dp else 8.dp),
-                        contentPadding = PaddingValues(vertical = if (isFullscreen) 4.dp else 10.dp),
+                        contentPadding = if (isFullscreen) {
+                            WindowInsets.displayCutout.asPaddingValues()
+                        } else {
+                            PaddingValues(vertical = 10.dp)
+                        },
                         verticalArrangement = Arrangement.spacedBy(10.dp)
                     ) {
                         items(pageCount, key = { it }) { pageIdx ->
@@ -587,7 +603,9 @@ fun PdfViewerPane(
             exit = fadeOut(tween(220)),
             modifier = Modifier
                 .align(Alignment.BottomCenter)
-                .navigationBarsPadding()
+                .windowInsetsPadding(
+                    WindowInsets.safeDrawing.only(WindowInsetsSides.Bottom + WindowInsetsSides.Horizontal)
+                )
                 .padding(14.dp)
         ) {
             val pillShape = RoundedCornerShape(12.dp)

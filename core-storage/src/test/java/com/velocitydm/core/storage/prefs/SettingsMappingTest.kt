@@ -28,7 +28,8 @@ class SettingsMappingTest {
             SettingsRepository.Keys.SCHEDULE_START_MINUTE to 2000,
             SettingsRepository.Keys.SCHEDULE_END_MINUTE to -10,
             SettingsRepository.Keys.SEARCH_ENGINE to "UNKNOWN_ENGINE",
-            SettingsRepository.Keys.FORCE_DARK_WEB to true
+            SettingsRepository.Keys.FORCE_DARK_WEB to true,
+            SettingsRepository.Keys.ADS_ENABLED to false
         )
 
         val settings = SettingsRepository.mapPreferences(prefs)
@@ -44,5 +45,6 @@ class SettingsMappingTest {
         assertEquals(0, settings.scheduleEndMinuteOfDay)
         assertEquals(BrowserSearchEngine.GOOGLE, settings.searchEngine)
         assertEquals(true, settings.forceDarkWeb)
+        assertEquals(false, settings.adsEnabled)
     }
 }

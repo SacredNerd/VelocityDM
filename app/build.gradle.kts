@@ -35,22 +35,21 @@ val hasReleaseSigning = releaseStoreFile != null &&
 
 android {
     namespace = "com.velocitydm.app"
-    compileSdk = 34
+    compileSdk = 36
 
     defaultConfig {
         applicationId = "com.velocitydm.app"
         minSdk = 26
-        targetSdk = 34
+        targetSdk = 36
         versionCode = 1
         versionName = "1.0.0"
-    }
 
-    flavorDimensions += "distribution"
-    productFlavors {
-        create("full") {
-            dimension = "distribution"
-            buildConfigField("boolean", "ALLOW_DIRECT_BATTERY_EXEMPTION", "true")
+        ndk {
+            abiFilters += listOf("arm64-v8a", "armeabi-v7a", "x86_64")
         }
+        buildConfigField("boolean", "ALLOW_DIRECT_BATTERY_EXEMPTION", "false")
+        buildConfigField("String", "ADMOB_NATIVE_AD_UNIT_ID", "\"ca-app-pub-9949033000294788/6439662982\"")
+        manifestPlaceholders["admobAppId"] = "ca-app-pub-9949033000294788~4416134875"
     }
 
     signingConfigs {
@@ -64,19 +63,16 @@ android {
         }
     }
 
-    splits {
-        abi {
-            isEnable = true
-            reset()
-            include("arm64-v8a", "armeabi-v7a", "x86_64")
-            isUniversalApk = true
-        }
-    }
-
     buildTypes {
+        debug {
+            buildConfigField("String", "ADMOB_NATIVE_AD_UNIT_ID", "\"ca-app-pub-3940256099942544/2247696110\"")
+            manifestPlaceholders["admobAppId"] = "ca-app-pub-3940256099942544~3347511713"
+        }
         release {
             isMinifyEnabled = true
             isShrinkResources = true
+            buildConfigField("String", "ADMOB_NATIVE_AD_UNIT_ID", "\"ca-app-pub-9949033000294788/6439662982\"")
+            manifestPlaceholders["admobAppId"] = "ca-app-pub-9949033000294788~4416134875"
             if (hasReleaseSigning) {
                 signingConfig = signingConfigs.getByName("release")
             }
@@ -111,11 +107,7 @@ android {
         if (buildType.name == "release") {
             outputs.all {
                 val impl = this as? BaseVariantOutputImpl
-                val abi = impl?.filters
-                    ?.firstOrNull { it.filterType == "ABI" }
-                    ?.identifier
-                    ?: "universal"
-                impl?.outputFileName = "Velocity-v${versionName}-${flavorName}-$abi.apk"
+                impl?.outputFileName = "Velocity-v${versionName}-play.apk"
             }
         }
     }
@@ -126,7 +118,6 @@ dependencies {
     implementation(project(":core-storage"))
     implementation(project(":engine-aria2"))
     implementation(project(":engine-netmerge"))
-    implementation(project(":engine-ytdlp"))
     implementation(project(":feature-browser"))
     implementation(project(":feature-filemanager"))
 
@@ -140,6 +131,8 @@ dependencies {
     implementation(libs.okhttp)
     implementation(libs.coil.compose)
     implementation(libs.androidx.documentfile)
+    implementation(libs.play.services.ads)
+    implementation(libs.google.ump)
 
     implementation(libs.hilt.android)
     ksp(libs.hilt.compiler)
