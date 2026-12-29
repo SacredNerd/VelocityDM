@@ -20,7 +20,13 @@ data class SniffedMediaItem(
     val fileName: String,
     val kind: SniffedMediaKind,
     val mimeType: String? = null,
-    val sourcePageUrl: String? = null
+    val sourcePageUrl: String? = null,
+    val resolution: String? = null
+)
+
+data class ManifestInspectResult(
+    val isDrm: Boolean,
+    val variants: List<SniffedMediaItem> = emptyList()
 )
 
 /**
@@ -177,13 +183,37 @@ object MediaSniffer {
         }
 
         val fileName = deriveFileName(trimmed, cleanPath, kind, suggestedTitle)
+        val resolution = extractResolutionLabel(trimmed, fileName)
         return SniffedMediaItem(
             url = trimmed,
             fileName = fileName,
             kind = kind,
             mimeType = normalizedMime,
-            sourcePageUrl = pageUrl
+            sourcePageUrl = pageUrl,
+            resolution = resolution
         )
+    }
+
+    fun extractResolutionLabel(url: String, fileName: String = ""): String? {
+        val combined = "$fileName $url".lowercase(Locale.US)
+        Regex("""(?:^|[^0-9])(\d{3,4})x(\d{3,4})(?:[^0-9]|$)""").find(combined)?.let { m ->
+            val h = m.groupValues[2].toIntOrNull()
+            if (h != null && h in 144..4320) return "${h}p"
+        }
+        Regex("""(?:^|[^0-9a-z])(4320p|2160p|1440p|1080p|720p|480p|360p|240p|144p)(?:[^0-9a-z]|$)""")
+            .find(combined)?.let { m ->
+                return m.groupValues[1]
+            }
+        Regex("""(?:^|[^0-9a-z])(4k|uhd|fhd|hd)(?:[^0-9a-z]|$)""")
+            .find(combined)?.let { m ->
+                return when (m.groupValues[1]) {
+                    "4k", "uhd" -> "2160p"
+                    "fhd" -> "1080p"
+                    "hd" -> "720p"
+                    else -> null
+                }
+            }
+        return null
     }
 
     fun isManifestUrl(url: String): Boolean {
@@ -200,7 +230,25 @@ object MediaSniffer {
         cookies: String? = null,
         userAgent: String? = null,
         referer: String? = null
-    ): Boolean {
+    ): Boolean = inspectManifest(
+        manifestUrl = manifestUrl,
+        cookies = cookies,
+        userAgent = userAgent,
+        referer = referer
+    ).isDrm
+
+    /**
+     * Fetches an HLS/DASH manifest to verify it is not DRM-encrypted and extracts
+     * individual resolution variants if it is an HLS master playlist.
+     */
+    fun inspectManifest(
+        manifestUrl: String,
+        cookies: String? = null,
+        userAgent: String? = null,
+        referer: String? = null,
+        pageUrl: String? = null,
+        suggestedTitle: String? = null
+    ): ManifestInspectResult {
         var conn: HttpURLConnection? = null
         return try {
             conn = (URL(manifestUrl).openConnection() as HttpURLConnection).apply {
@@ -211,7 +259,7 @@ object MediaSniffer {
                 if (!cookies.isNullOrBlank()) setRequestProperty("Cookie", cookies)
                 if (!referer.isNullOrBlank()) setRequestProperty("Referer", referer)
             }
-            if (conn.responseCode !in 200..299) return false
+            if (conn.responseCode !in 200..299) return ManifestInspectResult(isDrm = false)
             val body = BufferedReader(InputStreamReader(conn.inputStream)).use { reader ->
                 val sb = StringBuilder()
                 val buf = CharArray(4096)
@@ -223,11 +271,72 @@ object MediaSniffer {
                 }
                 sb.toString()
             }
-            isDrmManifest(body)
+            if (isDrmManifest(body)) {
+                return ManifestInspectResult(isDrm = true)
+            }
+            val variants = parseHlsMasterVariants(
+                manifestUrl = manifestUrl,
+                body = body,
+                pageUrl = pageUrl,
+                suggestedTitle = suggestedTitle
+            )
+            ManifestInspectResult(isDrm = false, variants = variants)
         } catch (_: Exception) {
-            false
+            ManifestInspectResult(isDrm = false)
         } finally {
             conn?.disconnect()
+        }
+    }
+
+    private fun parseHlsMasterVariants(
+        manifestUrl: String,
+        body: String,
+        pageUrl: String?,
+        suggestedTitle: String?
+    ): List<SniffedMediaItem> {
+        val lines = body.lineSequence().map { it.trim() }.filter { it.isNotEmpty() }.toList()
+        if (lines.none { it.startsWith("#EXT-X-STREAM-INF:") }) return emptyList()
+        val baseUri = runCatching { URI(manifestUrl) }.getOrNull() ?: return emptyList()
+        val titleBase = suggestedTitle?.takeIf { it.isNotBlank() }
+            ?.replace(Regex("""[\\/:*?"<>|]"""), "_")
+            ?.take(60)
+            ?: "stream"
+        val out = mutableListOf<SniffedMediaItem>()
+        var pendingRes: String? = null
+        var pendingBw = 0L
+        var expectUri = false
+        for (line in lines) {
+            if (line.startsWith("#EXT-X-STREAM-INF:")) {
+                val resAttr = Regex("""RESOLUTION=(\d+x\d+)""").find(line)?.groupValues?.get(1)
+                val h = resAttr?.substringAfter('x')?.toIntOrNull()
+                pendingBw = Regex("""BANDWIDTH=(\d+)""").find(line)?.groupValues?.get(1)?.toLongOrNull() ?: 0L
+                pendingRes = when {
+                    h != null && h > 0 -> "${h}p"
+                    pendingBw > 0L -> "${pendingBw / 1000} kbps"
+                    else -> null
+                }
+                expectUri = true
+            } else if (!line.startsWith("#") && expectUri) {
+                val resolved = runCatching { baseUri.resolve(line).toString() }.getOrNull()
+                if (!resolved.isNullOrBlank() && !isDrmUrl(resolved)) {
+                    val resLabel = pendingRes ?: extractResolutionLabel(resolved)
+                    val name = if (resLabel != null) "${titleBase}_$resLabel.ts" else "$titleBase.ts"
+                    out.add(
+                        SniffedMediaItem(
+                            url = resolved,
+                            fileName = name,
+                            kind = SniffedMediaKind.STREAM,
+                            mimeType = "application/x-mpegURL",
+                            sourcePageUrl = pageUrl,
+                            resolution = resLabel
+                        )
+                    )
+                }
+                expectUri = false
+            }
+        }
+        return out.distinctBy { it.url }.sortedByDescending { item ->
+            item.resolution?.removeSuffix("p")?.toIntOrNull() ?: 0
         }
     }
 
@@ -315,11 +424,16 @@ object MediaSniffer {
         val cleanLowerSeg = sanitizedSeg.lowercase(Locale.US)
         val isScriptPage = kind != SniffedMediaKind.FILE &&
             SCRIPT_OR_PAGE_EXTENSIONS.any { cleanLowerSeg.endsWith(it) }
+        val isKnownExt = AUDIO_EXTENSIONS.any { cleanLowerSeg.endsWith(it) } ||
+            VIDEO_EXTENSIONS.any { cleanLowerSeg.endsWith(it) } ||
+            STREAM_EXTENSIONS.any { cleanLowerSeg.endsWith(it) } ||
+            FILE_EXTENSIONS.any { cleanLowerSeg.endsWith(it) }
         if (sanitizedSeg.isNotBlank() &&
             sanitizedSeg.contains('.') &&
             sanitizedSeg != "." &&
             sanitizedSeg != ".." &&
-            !isScriptPage
+            !isScriptPage &&
+            (isKnownExt || kind == SniffedMediaKind.FILE)
         ) {
             return sanitizedSeg
         }

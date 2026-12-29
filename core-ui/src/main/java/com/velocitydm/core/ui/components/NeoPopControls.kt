@@ -325,7 +325,7 @@ fun SegmentedSplitProgressBar(
         if (partsProgress.isNullOrBlank()) {
             emptyList()
         } else {
-            partsProgress.split(",")
+            val parsed = partsProgress.split(",")
                 .mapNotNull { raw ->
                     val token = raw.trim()
                     if (token.isEmpty()) return@mapNotNull null
@@ -339,10 +339,40 @@ fun SegmentedSplitProgressBar(
                         "D" to value.safeFraction()
                     }
                 }
+            if (parsed.size <= 16) {
+                parsed
+            } else {
+                val maxBuckets = 16
+                buildList(maxBuckets) {
+                    for (b in 0 until maxBuckets) {
+                        val startIdx = (b * parsed.size) / maxBuckets
+                        val endIdx = ((b + 1) * parsed.size) / maxBuckets
+                        val group = parsed.subList(startIdx, endIdx)
+                        val avg = (group.sumOf { it.second.toDouble() } / group.size).toFloat().safeFraction()
+                        var cWeight = 0f
+                        var wWeight = 0f
+                        for ((tag, frac) in group) {
+                            val weight = if (frac > 0f) frac else 0.1f
+                            when (tag) {
+                                "C" -> cWeight += weight
+                                "W" -> wWeight += weight
+                            }
+                        }
+                        val dominantTag = when {
+                            cWeight > wWeight -> "C"
+                            wWeight > 0f -> "W"
+                            cWeight > 0f -> "C"
+                            else -> group.first().first
+                        }
+                        add(dominantTag to avg)
+                    }
+                }
+            }
         }
     }
 
     val barShape = RoundedCornerShape(4.dp)
+    val segShape = RoundedCornerShape(3.dp)
 
     if (segments.isEmpty()) {
         Box(
@@ -366,7 +396,7 @@ fun SegmentedSplitProgressBar(
                 .fillMaxWidth()
                 .height(6.dp)
                 .clip(barShape),
-            horizontalArrangement = Arrangement.spacedBy(2.dp)
+            horizontalArrangement = Arrangement.spacedBy(if (segments.size > 12) 1.5.dp else 2.dp)
         ) {
             segments.forEach { (tag, fraction) ->
                 val segmentColor = when (tag) {
@@ -378,15 +408,15 @@ fun SegmentedSplitProgressBar(
                     modifier = Modifier
                         .weight(1f)
                         .fillMaxHeight()
-                        .clip(barShape)
-                        .background(ObsidianColors.SubtleSurface, barShape)
+                        .clip(segShape)
+                        .background(ObsidianColors.SubtleSurface, segShape)
                 ) {
                     Box(
                         modifier = Modifier
                             .fillMaxWidth(fraction)
                             .fillMaxHeight()
-                            .clip(barShape)
-                            .background(segmentColor, barShape)
+                            .clip(segShape)
+                            .background(segmentColor, segShape)
                     )
                 }
             }
@@ -485,33 +515,67 @@ fun NeoPopSwipeToDownload(
         }.getOrNull()
     }
 
-    fun triggerTick() {
-        val performed = view.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
-        if (!performed) {
+    fun triggerTick(progress: Float = 0.5f) {
+        val didVibrate = if (vibrator?.hasVibrator() == true) {
             runCatching {
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q && vibrator?.hasVibrator() == true) {
-                    vibrator.vibrate(VibrationEffect.createPredefined(VibrationEffect.EFFECT_TICK))
-                } else {
-                    haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                when {
+                    vibrator.hasAmplitudeControl() -> {
+                        val amp = (145 + (progress.coerceIn(0f, 1f) * 95f).toInt()).coerceIn(1, 255)
+                        vibrator.vibrate(VibrationEffect.createOneShot(18L, amp))
+                        true
+                    }
+                    Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q -> {
+                        vibrator.vibrate(VibrationEffect.createPredefined(VibrationEffect.EFFECT_CLICK))
+                        true
+                    }
+                    else -> {
+                        vibrator.vibrate(VibrationEffect.createOneShot(18L, VibrationEffect.DEFAULT_AMPLITUDE))
+                        true
+                    }
                 }
+            }.getOrDefault(false)
+        } else {
+            false
+        }
+        if (!didVibrate) {
+            val performed = view.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
+            if (!performed) {
+                haptic.performHapticFeedback(HapticFeedbackType.LongPress)
             }
         }
     }
 
     fun triggerConfirm() {
-        val confirmConstant = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-            HapticFeedbackConstants.CONFIRM
-        } else {
-            HapticFeedbackConstants.CONTEXT_CLICK
-        }
-        val performed = view.performHapticFeedback(confirmConstant)
-        if (!performed) {
+        val didVibrate = if (vibrator?.hasVibrator() == true) {
             runCatching {
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q && vibrator?.hasVibrator() == true) {
-                    vibrator.vibrate(VibrationEffect.createPredefined(VibrationEffect.EFFECT_CLICK))
-                } else {
-                    haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                when {
+                    vibrator.hasAmplitudeControl() -> {
+                        vibrator.vibrate(
+                            VibrationEffect.createWaveform(
+                                longArrayOf(0L, 38L, 24L, 52L),
+                                intArrayOf(0, 220, 0, 255),
+                                -1
+                            )
+                        )
+                        true
+                    }
+                    Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q -> {
+                        vibrator.vibrate(VibrationEffect.createPredefined(VibrationEffect.EFFECT_HEAVY_CLICK))
+                        true
+                    }
+                    else -> {
+                        vibrator.vibrate(VibrationEffect.createOneShot(50L, VibrationEffect.DEFAULT_AMPLITUDE))
+                        true
+                    }
                 }
+            }.getOrDefault(false)
+        } else {
+            false
+        }
+        if (!didVibrate) {
+            val performed = view.performHapticFeedback(HapticFeedbackConstants.LONG_PRESS)
+            if (!performed) {
+                haptic.performHapticFeedback(HapticFeedbackType.LongPress)
             }
         }
     }
@@ -601,8 +665,9 @@ fun NeoPopSwipeToDownload(
                         detectHorizontalDragGestures(
                             onDragStart = {
                                 localProgress = dragProgress.value.let { if (it.isFinite()) it.coerceIn(0f, 1f) else 0f }
-                                lastBucket = (localProgress * 10f).toInt()
+                                lastBucket = (localProgress * 12f).toInt()
                                 thresholdCrossed = localProgress >= 0.85f
+                                triggerTick(localProgress)
                             },
                             onHorizontalDrag = { change, dragAmount ->
                                 change.consume()
@@ -611,10 +676,10 @@ fun NeoPopSwipeToDownload(
                                 val snapTarget = localProgress
                                 scope.launch { dragProgress.snapTo(snapTarget) }
 
-                                val bucket = (localProgress * 10f).toInt()
+                                val bucket = (localProgress * 12f).toInt()
                                 if (bucket != lastBucket) {
                                     lastBucket = bucket
-                                    triggerTick()
+                                    triggerTick(localProgress)
                                 }
                                 if (!thresholdCrossed && localProgress >= 0.85f) {
                                     thresholdCrossed = true

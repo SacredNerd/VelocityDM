@@ -182,6 +182,16 @@ class TrashRepository @Inject constructor(
                     }
                 }
 
+                // SAF URIs (files or subfolders) copy via DocumentsContract without losing subfolder docIds
+                if (uri.scheme == "content" && uriString.contains("/tree/")) {
+                    return@withContext moveSafToTrash(
+                        treeUri = uri,
+                        docUri = uri,
+                        displayNameHint = displayNameHint,
+                        notifyStorage = notifyStorage
+                    )
+                }
+
                 val doc = DocumentFile.fromSingleUri(context, uri)
                 val resolvedName = displayNameHint?.takeIf { it.isNotBlank() }
                     ?: doc?.name?.takeIf { it.isNotBlank() }
@@ -194,12 +204,10 @@ class TrashRepository @Inject constructor(
                 val isDir = doc?.isDirectory == true
 
                 if (isDir) {
-                    val treeDoc = DocumentFile.fromTreeUri(context, uri) ?: doc
-                    if (treeDoc != null && treeDoc.isDirectory) {
-                        dest.mkdirs()
-                        copyDocumentTree(treeDoc, dest)
-                    }
+                    SafDocumentUtils.copyDocumentTreeToLocal(context, uri, uri, dest)
                 } else {
+                    val approxSize = queryUriSizeBytes(uri) ?: doc?.length() ?: -1L
+                    ensureSpaceForTrash(targetDir, approxSize)
                     context.contentResolver.openInputStream(uri)?.use { input ->
                         FileOutputStream(dest).use { out -> input.copyTo(out, 256 * 1024) }
                     } ?: error("Unable to read item for Trash")
@@ -231,6 +239,124 @@ class TrashRepository @Inject constructor(
                 entry
             }
         }
+
+    suspend fun moveSafToTrash(
+        treeUri: Uri,
+        docUri: Uri,
+        displayNameHint: String? = null,
+        originalPathHint: String? = null,
+        notifyStorage: Boolean = true
+    ): Result<TrashEntry> = withContext(Dispatchers.IO) {
+        runCatching {
+            val effectiveDoc = SafDocumentUtils.effectiveDocumentUri(context, treeUri, docUri)
+            val info = SafDocumentUtils.queryDocumentInfo(context, effectiveDoc)
+            val resolvedName = displayNameHint?.takeIf { it.isNotBlank() }
+                ?: info?.displayName?.takeIf { it.isNotBlank() }
+                ?: effectiveDoc.lastPathSegment?.substringAfterLast('/')?.takeIf { it.isNotBlank() }
+                ?: "item.bin"
+            val id = UUID.randomUUID().toString()
+            val trashedName = "${id.take(8)}_${sanitizeSegment(resolvedName)}"
+            val targetDir = sharedExternalTrashDir() ?: internalTrashDir
+            val dest = File(targetDir, trashedName)
+            val isDir = info?.isDirectory == true
+                || DocumentFile.fromSingleUri(context, effectiveDoc)?.isDirectory == true
+
+            val estimatedBytes = if (isDir) {
+                SafDocumentUtils.estimateTreeSizeBytes(context, treeUri, effectiveDoc)
+            } else {
+                info?.sizeBytes?.coerceAtLeast(0L) ?: queryUriSizeBytes(effectiveDoc) ?: -1L
+            }
+            ensureSpaceForTrash(targetDir, estimatedBytes)
+
+            try {
+                if (isDir) {
+                    SafDocumentUtils.copyDocumentTreeToLocal(context, treeUri, effectiveDoc, dest)
+                } else {
+                    context.contentResolver.openInputStream(effectiveDoc)?.use { input ->
+                        FileOutputStream(dest).use { out -> input.copyTo(out, 256 * 1024) }
+                    } ?: error("Unable to read SAF item for Trash")
+                }
+            } catch (t: Throwable) {
+                runCatching { dest.deleteRecursively() }
+                throw t
+            }
+
+            val size = if (isDir) estimateSizeBytes(dest) else dest.length()
+            val deleted = SafDocumentUtils.deleteDocument(context, treeUri, effectiveDoc)
+            if (!deleted) {
+                dest.deleteRecursively()
+                error("Unable to delete original SAF item \"$resolvedName\"")
+            }
+
+            val entry = TrashEntry(
+                id = id,
+                originalName = resolvedName,
+                originalPath = originalPathHint,
+                originalContentUri = effectiveDoc.toString(),
+                sizeBytes = size,
+                isDirectory = isDir,
+                deletedAtMillis = System.currentTimeMillis(),
+                trashedFileName = trashedName,
+                trashedDirPath = targetDir.absolutePath
+            )
+            synchronized(lock) {
+                writeIndexLocked(readIndexLocked() + entry)
+            }
+            if (notifyStorage) {
+                storageExporter.notifyStorageChanged()
+            }
+            entry
+        }
+    }
+
+    suspend fun stageTrashCopy(
+        uriString: String,
+        displayNameHint: String? = null,
+        originalPathHint: String? = null
+    ): Result<TrashEntry> = withContext(Dispatchers.IO) {
+        runCatching {
+            val uri = Uri.parse(uriString)
+            val doc = DocumentFile.fromSingleUri(context, uri)
+            val resolvedName = displayNameHint?.takeIf { it.isNotBlank() }
+                ?: doc?.name?.takeIf { it.isNotBlank() }
+                ?: uri.lastPathSegment?.substringAfterLast('/')?.takeIf { it.isNotBlank() }
+                ?: "item.bin"
+            val id = UUID.randomUUID().toString()
+            val trashedName = "${id.take(8)}_${sanitizeSegment(resolvedName)}"
+            val targetDir = internalTrashDir
+            val dest = File(targetDir, trashedName)
+            val approxSize = queryUriSizeBytes(uri) ?: doc?.length() ?: -1L
+            ensureSpaceForTrash(targetDir, approxSize)
+            context.contentResolver.openInputStream(uri)?.use { input ->
+                FileOutputStream(dest).use { out -> input.copyTo(out, 256 * 1024) }
+            } ?: error("Unable to read item for Trash")
+            TrashEntry(
+                id = id,
+                originalName = resolvedName,
+                originalPath = originalPathHint,
+                originalContentUri = uriString,
+                sizeBytes = dest.length(),
+                isDirectory = false,
+                deletedAtMillis = System.currentTimeMillis(),
+                trashedFileName = trashedName,
+                trashedDirPath = targetDir.absolutePath
+            )
+        }
+    }
+
+    suspend fun commitStagedTrashEntries(entries: List<TrashEntry>) = withContext(Dispatchers.IO) {
+        if (entries.isEmpty()) return@withContext
+        synchronized(lock) {
+            writeIndexLocked(readIndexLocked() + entries)
+        }
+        storageExporter.notifyStorageChanged()
+    }
+
+    suspend fun discardStagedTrashEntries(entries: List<TrashEntry>) = withContext(Dispatchers.IO) {
+        entries.forEach { entry ->
+            runCatching { payloadFileFor(entry).deleteRecursively() }
+        }
+    }
 
     private fun resolveMediaStoreLocalFile(uri: Uri): File? {
         val dataPath = runCatching {
@@ -282,7 +408,27 @@ class TrashRepository @Inject constructor(
                         }
                         uniqueTarget.absolutePath
                     } else {
-                        exportRestoredToVelocity(trashedFile, entry)
+                        val safParent = parent?.let {
+                            SafDocumentUtils.resolveDocumentInTrees(
+                                context = context,
+                                absolutePath = it.absolutePath,
+                                preferredTreeUri = settingsRepository.settings.first().safTreeUri
+                            )
+                        }
+                        if (safParent != null) {
+                            SafDocumentUtils.copyLocalToSaf(
+                                context = context,
+                                src = trashedFile,
+                                destTreeUri = safParent.first,
+                                destParentDocUri = safParent.second,
+                                mimeGuesser = { name -> storageExporter.guessMimeType(name) },
+                                overrideName = entry.originalName
+                            )
+                            trashedFile.deleteRecursively()
+                            targetOriginal.absolutePath
+                        } else {
+                            exportRestoredToVelocity(trashedFile, entry)
+                        }
                     }
                 }
                 else -> exportRestoredToVelocity(trashedFile, entry)
@@ -338,18 +484,36 @@ class TrashRepository @Inject constructor(
         return exported
     }
 
-    private fun copyDocumentTree(sourceDir: DocumentFile, destDir: File) {
-        for (child in sourceDir.listFiles()) {
-            val name = sanitizeSegment(child.name ?: "item")
-            val target = File(destDir, name)
-            if (child.isDirectory) {
-                target.mkdirs()
-                copyDocumentTree(child, target)
-            } else {
-                context.contentResolver.openInputStream(child.uri)?.use { input ->
-                    FileOutputStream(target).use { out -> input.copyTo(out, 64 * 1024) }
+    private fun queryUriSizeBytes(uri: Uri): Long? {
+        if (uri.scheme == "content" && uri.authority == MediaStore.AUTHORITY) {
+            val queried = runCatching {
+                context.contentResolver.query(
+                    uri,
+                    arrayOf(MediaStore.MediaColumns.SIZE),
+                    null,
+                    null,
+                    null
+                )?.use { cursor ->
+                    if (cursor.moveToFirst()) {
+                        val idx = cursor.getColumnIndex(MediaStore.MediaColumns.SIZE)
+                        if (idx >= 0 && !cursor.isNull(idx)) cursor.getLong(idx) else null
+                    } else null
                 }
-            }
+            }.getOrNull()
+            if (queried != null && queried >= 0L) return queried
+        }
+        return runCatching {
+            context.contentResolver.openAssetFileDescriptor(uri, "r")?.use { it.length.takeIf { len -> len >= 0L } }
+        }.getOrNull()
+    }
+
+    private fun ensureSpaceForTrash(targetDir: File, requiredBytes: Long) {
+        if (requiredBytes <= 0L) return
+        val freeBytes = runCatching { targetDir.usableSpace }.getOrDefault(0L)
+        val safetyMargin = 16L * 1024L * 1024L
+        if (freeBytes > 0L && freeBytes < requiredBytes + safetyMargin) {
+            val needMb = (requiredBytes / (1024L * 1024L)).coerceAtLeast(1L)
+            error("Not enough space (${needMb}MB needed) to move to Trash — enable 'Delete permanently'")
         }
     }
 

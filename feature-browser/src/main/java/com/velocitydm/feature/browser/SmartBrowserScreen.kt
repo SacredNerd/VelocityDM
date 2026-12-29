@@ -7,6 +7,7 @@ import android.content.ClipboardManager
 import android.content.Context
 import android.content.ContextWrapper
 import android.content.Intent
+import android.content.pm.ApplicationInfo
 import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.os.Build
@@ -14,12 +15,14 @@ import android.os.Handler
 import android.os.Looper
 import android.print.PrintAttributes
 import android.print.PrintManager
+import android.util.Log
 import android.widget.Toast
 import android.view.View
 import android.view.ViewGroup
 import android.webkit.CookieManager
 import android.webkit.JavascriptInterface
 import android.webkit.PermissionRequest
+import android.webkit.RenderProcessGoneDetail
 import android.webkit.URLUtil
 import android.webkit.WebChromeClient
 import android.webkit.WebResourceRequest
@@ -123,6 +126,7 @@ import androidx.compose.material.icons.filled.FindInPage
 import androidx.compose.material.icons.filled.Folder
 import androidx.compose.material.icons.filled.History
 import androidx.compose.material.icons.filled.Home
+import androidx.compose.material.icons.filled.Key
 import androidx.compose.material.icons.filled.KeyboardArrowDown
 import androidx.compose.material.icons.filled.KeyboardArrowUp
 import androidx.compose.material.icons.filled.MoreVert
@@ -744,10 +748,21 @@ private val MEDIA_SNIFFER_JS = """
             } catch (_) {}
         }
 
+        function isPotentialMedia(url, ct) {
+            var c = String(ct || '').toLowerCase();
+            if (c.indexOf('video/') === 0 || c.indexOf('audio/') === 0 ||
+                c.indexOf('mpegurl') !== -1 || c.indexOf('dash+xml') !== -1) {
+                return true;
+            }
+            var u = String(url || '').toLowerCase().split('#')[0].split('?')[0];
+            return /\.(mp4|m4v|webm|mkv|mov|avi|flv|3gp|m3u8|mpd|mp3|m4a|aac|flac|ogg|opus|wav|zip|rar|7z|pdf|apk|torrent)$/.test(u);
+        }
+
         function notifyCandidate(url, mime) {
             try {
                 if (!url || typeof url !== 'string') return;
                 if (url.indexOf('http://') !== 0 && url.indexOf('https://') !== 0) return;
+                if (!isPotentialMedia(url, mime)) return;
                 if (window.VelocityMediaSnifferBridge && window.VelocityMediaSnifferBridge.onMediaCandidate) {
                     window.VelocityMediaSnifferBridge.onMediaCandidate(url, mime || '', document.title || '');
                 }
@@ -1237,6 +1252,12 @@ fun SmartBrowserScreen(
     var showAddShortcutDialog by remember { mutableStateOf(false) }
 
     val tabsStore = remember(context) { BrowserTabsStore(context) }
+    val passwordStore = remember(context) { BrowserPasswordStore(context) }
+    var showPasswordsPage by remember { mutableStateOf(false) }
+    var pendingSaveCredential by remember { mutableStateOf<PendingPasswordPrompt?>(null) }
+    var autofillSuggestionForTab by remember { mutableStateOf<Pair<String, SavedPasswordEntry>?>(null) }
+    val tabDraftCredentials = remember { mutableMapOf<String, PendingPasswordPrompt>() }
+    val tabLastUsernameByHost = remember { mutableMapOf<String, String>() }
     val initialTabSession = remember(tabsStore) { tabsStore.load() }
     val tabs = remember {
         mutableStateListOf<BrowserTab>().apply {
@@ -1312,10 +1333,11 @@ fun SmartBrowserScreen(
         mutableStateOf(TextFieldValue(displayUrlForInput(currentTab.url)))
     }
     var pendingAddressSelectAll by remember { mutableStateOf(false) }
+    var selectAllConsumedForSession by remember { mutableStateOf(false) }
+    var suppressNextReleaseCollapse by remember { mutableStateOf(false) }
     var addressUserEdited by remember(currentTab.id) { mutableStateOf(false) }
     var addressBarFocused by remember { mutableStateOf(false) }
     val addressInteractionSource = remember(currentTab.id) { MutableInteractionSource() }
-    var homeQuery by remember(currentTab.id) { mutableStateOf("") }
     var localAdBlockOverride by remember { mutableStateOf(adBlockEnabled) }
     LaunchedEffect(adBlockEnabled) {
         localAdBlockOverride = adBlockEnabled
@@ -1337,26 +1359,27 @@ fun SmartBrowserScreen(
     }
 
     LaunchedEffect(pendingAddressSelectAll, addressBarFocused) {
-        if (pendingAddressSelectAll && addressBarFocused && !addressUserEdited) {
+        if (pendingAddressSelectAll && addressBarFocused && !addressUserEdited && !selectAllConsumedForSession) {
             delay(40L)
-            if (addressBarFocused && !addressUserEdited && urlFieldValue.text.isNotEmpty()) {
+            if (addressBarFocused && !addressUserEdited && !selectAllConsumedForSession && urlFieldValue.text.isNotEmpty()) {
                 urlFieldValue = urlFieldValue.copy(selection = TextRange(0, urlFieldValue.text.length))
             }
-            delay(140L)
-            if (addressBarFocused && !addressUserEdited && urlFieldValue.text.isNotEmpty()) {
+            delay(120L)
+            if (addressBarFocused && !addressUserEdited && !selectAllConsumedForSession && urlFieldValue.text.isNotEmpty()) {
                 urlFieldValue = urlFieldValue.copy(selection = TextRange(0, urlFieldValue.text.length))
             }
             pendingAddressSelectAll = false
+            suppressNextReleaseCollapse = false
+            selectAllConsumedForSession = true
         }
     }
 
     LaunchedEffect(addressInteractionSource, currentTab.id) {
         addressInteractionSource.interactions.collect { interaction ->
-            if (interaction is PressInteraction.Release && !addressUserEdited && urlFieldValue.text.isNotEmpty()) {
-                delay(30L)
-                if (addressBarFocused && !addressUserEdited && urlFieldValue.text.isNotEmpty()) {
-                    urlFieldValue = urlFieldValue.copy(selection = TextRange(0, urlFieldValue.text.length))
-                }
+            if (interaction is PressInteraction.Press && addressBarFocused && !pendingAddressSelectAll) {
+                // Any subsequent tap after the initial focus-gain tap places cursor at tapped spot
+                selectAllConsumedForSession = true
+                suppressNextReleaseCollapse = false
             }
         }
     }
@@ -1378,6 +1401,86 @@ fun SmartBrowserScreen(
     val currentActiveTabId by rememberUpdatedState(currentTab.id)
     val currentOnCaptureDownload by rememberUpdatedState(onCaptureDownload)
     val currentSetUrlInputText by rememberUpdatedState(setUrlInputText)
+    val buildSavePromptFor: (String, String, String, String) -> PendingPasswordPrompt? = { tabId, pageUrl, username, password ->
+        val tab = tabs.firstOrNull { it.id == tabId }
+        val hostLabel = BrowserPasswordStore.extractHost(pageUrl)
+        if (tab?.isIncognito != true && hostLabel != null && password.isNotEmpty()) {
+            val resolvedUser = username.trim().ifBlank {
+                tabLastUsernameByHost["$tabId|$hostLabel"].orEmpty()
+            }
+            if (!passwordStore.isNeverSave(pageUrl) &&
+                !passwordStore.hasExactCredential(pageUrl, resolvedUser, password)
+            ) {
+                val existingForUser = passwordStore.findForUrl(pageUrl).any {
+                    it.username.equals(resolvedUser, ignoreCase = true)
+                }
+                PendingPasswordPrompt(
+                    url = pageUrl,
+                    host = hostLabel,
+                    username = resolvedUser,
+                    password = password,
+                    isUpdate = existingForUser
+                )
+            } else {
+                null
+            }
+        } else {
+            null
+        }
+    }
+    val currentOnCredentialsSubmitted by rememberUpdatedState<(String, String, String, String) -> Unit> { tabId, pageUrl, username, password ->
+        tabDraftCredentials.remove(tabId)
+        val prompt = buildSavePromptFor(tabId, pageUrl, username, password)
+        if (prompt != null) {
+            pendingSaveCredential = prompt
+            autofillSuggestionForTab = null
+        }
+    }
+    val currentOnCredentialsDraft by rememberUpdatedState<(String, String, String, String) -> Unit> { tabId, pageUrl, username, password ->
+        val hostLabel = BrowserPasswordStore.extractHost(pageUrl)
+        if (hostLabel != null && username.isNotBlank()) {
+            tabLastUsernameByHost["$tabId|$hostLabel"] = username.trim()
+        }
+        val prompt = buildSavePromptFor(tabId, pageUrl, username, password)
+        if (prompt != null) {
+            tabDraftCredentials[tabId] = prompt
+        } else {
+            tabDraftCredentials.remove(tabId)
+        }
+    }
+    val currentOnUsernameDraft by rememberUpdatedState<(String, String, String) -> Unit> { tabId, pageUrl, username ->
+        val hostLabel = BrowserPasswordStore.extractHost(pageUrl)
+        if (hostLabel != null && username.isNotBlank()) {
+            tabLastUsernameByHost["$tabId|$hostLabel"] = username.trim()
+        }
+    }
+    val currentPromoteDraftIfNavigated by rememberUpdatedState<(String, String?) -> Unit> { tabId, newUrl ->
+        val draft = tabDraftCredentials[tabId]
+        val newHost = BrowserPasswordStore.extractHost(newUrl)
+        if (draft != null && newHost != null) {
+            tabDraftCredentials.remove(tabId)
+            if (BrowserPasswordStore.hostsMatch(draft.host, newHost)) {
+                val refreshed = buildSavePromptFor(tabId, draft.url, draft.username, draft.password)
+                if (refreshed != null && pendingSaveCredential == null) {
+                    pendingSaveCredential = refreshed
+                    autofillSuggestionForTab = null
+                }
+            }
+        }
+    }
+    val currentOnLoginFormDetected by rememberUpdatedState<(String, String) -> Unit> { tabId, pageUrl ->
+        val tab = tabs.firstOrNull { it.id == tabId }
+        if (tab?.isIncognito != true && pendingSaveCredential == null) {
+            val matches = passwordStore.findForUrl(pageUrl)
+            autofillSuggestionForTab = if (matches.isNotEmpty()) {
+                tabId to matches.first()
+            } else if (autofillSuggestionForTab?.first == tabId) {
+                null
+            } else {
+                autofillSuggestionForTab
+            }
+        }
+    }
 
     LaunchedEffect(tabs.toList(), activeTabIndex) {
         val normalTabs = tabs.filterNot { it.isIncognito }
@@ -1522,22 +1625,40 @@ fun SmartBrowserScreen(
                             val ua = tabWebViews[tabId]?.settings?.userAgentString
                             coroutineScope.launch {
                                 try {
-                                    val isDrm = withContext(Dispatchers.IO) {
-                                        MediaSniffer.fetchAndCheckManifestDrm(
+                                    // Allow the page's video player to fetch and initialize first so
+                                    // single-use tokenized stream URLs are never raced or invalidated.
+                                    delay(1500L)
+                                    val result = withContext(Dispatchers.IO) {
+                                        MediaSniffer.inspectManifest(
                                             manifestUrl = item.url,
                                             cookies = cookies,
                                             userAgent = ua,
-                                            referer = effectiveRef
+                                            referer = effectiveRef,
+                                            pageUrl = pageUrl,
+                                            suggestedTitle = title ?: tabs.firstOrNull { it.id == tabId }?.title
                                         )
                                     }
                                     val stillOnSamePage = tabs.firstOrNull { it.id == tabId }?.url == pageUrl
                                     if (stillOnSamePage) {
-                                        if (isDrm) {
+                                        if (result.isDrm) {
                                             markTabDrmActive(tabId)
                                         } else if (tabDrmActive[tabId] != true) {
+                                            val toAdd = if (result.variants.isNotEmpty()) {
+                                                val refMap = tabMediaReferers.getOrPut(tabId) { LinkedHashMap() }
+                                                result.variants.forEach { v ->
+                                                    if (!effectiveRef.isNullOrBlank()) {
+                                                        refMap[v.url] = effectiveRef
+                                                    }
+                                                }
+                                                result.variants
+                                            } else {
+                                                listOf(item)
+                                            }
                                             val current = tabDetectedMedia[tabId].orEmpty()
-                                            if (current.none { it.url == item.url }) {
-                                                tabDetectedMedia[tabId] = (listOf(item) + current).take(30)
+                                            val existingUrls = current.mapTo(HashSet()) { it.url }
+                                            val fresh = toAdd.filter { it.url !in existingUrls }
+                                            if (fresh.isNotEmpty()) {
+                                                tabDetectedMedia[tabId] = (fresh + current).take(30)
                                             }
                                         }
                                     }
@@ -1799,7 +1920,8 @@ fun SmartBrowserScreen(
             ?: tabActiveWatchUrl[currentTab.id]
             ?: currentTab.url.takeIf { hasResolvableSocialMediaUrl(it) }
     }
-    val isSocialPage = !isHome && effectiveSocialUrl != null
+    val allowSocialResolve = onResolvePageMedia != null
+    val isSocialPage = allowSocialResolve && !isHome && effectiveSocialUrl != null
     val resolvedSocialEntry = tabResolvedFormats[currentTab.id]
     val resolvedSocialFormats = remember(resolvedSocialEntry, effectiveSocialUrl, isSocialPage) {
         if (isSocialPage &&
@@ -1814,7 +1936,7 @@ fun SmartBrowserScreen(
             emptyList()
         }
     }
-    val isResolvingSocialFormats = tabResolvingFormats[currentTab.id] == true
+    val isResolvingSocialFormats = isSocialPage && tabResolvingFormats[currentTab.id] == true
     val canGrabMedia = mediaSnifferEnabled && !isHome && (detectedMediaItems.isNotEmpty() || resolvedSocialFormats.isNotEmpty() || isSocialPage)
     val totalSnifferCount = if (mediaSnifferEnabled && !isHome) {
         detectedMediaItems.size + resolvedSocialFormats.size
@@ -1866,8 +1988,8 @@ fun SmartBrowserScreen(
                     .height(2.dp)
             )
         }
-        // Android-style Address Bar (hidden on velocity://home) with swipe-to-switch tabs
-        if (!isHome) {
+        // Android-style Address Bar (always shown, including homepage, with swipe-to-switch tabs)
+        run {
             val haptic = LocalHapticFeedback.current
             var addrDragAccum by remember { mutableStateOf(0f) }
             Row(
@@ -2054,15 +2176,27 @@ fun SmartBrowserScreen(
                                 if (textChanged) {
                                     addressUserEdited = true
                                     pendingAddressSelectAll = false
+                                    suppressNextReleaseCollapse = false
+                                    selectAllConsumedForSession = true
                                     urlFieldValue = next
                                 } else if (!addressUserEdited &&
                                     addressBarFocused &&
+                                    !selectAllConsumedForSession &&
+                                    (pendingAddressSelectAll || suppressNextReleaseCollapse) &&
                                     urlFieldValue.text.isNotEmpty() &&
                                     next.selection.collapsed
                                 ) {
-                                    // Preserve select-all on initial tap instead of letting pointer-up collapse cursor
+                                    // Preserve select-all on initial focus-gaining tap only
                                     urlFieldValue = next.copy(selection = TextRange(0, next.text.length))
+                                    pendingAddressSelectAll = false
+                                    suppressNextReleaseCollapse = false
+                                    selectAllConsumedForSession = true
                                 } else {
+                                    if (next.selection.collapsed && addressBarFocused) {
+                                        selectAllConsumedForSession = true
+                                        suppressNextReleaseCollapse = false
+                                        pendingAddressSelectAll = false
+                                    }
                                     urlFieldValue = next
                                 }
                             },
@@ -2075,6 +2209,8 @@ fun SmartBrowserScreen(
                                 onGo = {
                                     addressBarFocused = false
                                     pendingAddressSelectAll = false
+                                    suppressNextReleaseCollapse = false
+                                    selectAllConsumedForSession = false
                                     addressUserEdited = false
                                     navigateTo(urlFieldValue.text)
                                 }
@@ -2087,35 +2223,60 @@ fun SmartBrowserScreen(
                                     if (!wasFocused && focusState.isFocused) {
                                         addressUserEdited = false
                                         if (urlFieldValue.text.isNotEmpty()) {
+                                            selectAllConsumedForSession = false
+                                            suppressNextReleaseCollapse = true
                                             urlFieldValue = urlFieldValue.copy(
                                                 selection = TextRange(0, urlFieldValue.text.length)
                                             )
                                             pendingAddressSelectAll = true
+                                        } else {
+                                            selectAllConsumedForSession = true
+                                            suppressNextReleaseCollapse = false
+                                            pendingAddressSelectAll = false
                                         }
                                     } else if (!focusState.isFocused) {
                                         pendingAddressSelectAll = false
+                                        suppressNextReleaseCollapse = false
+                                        selectAllConsumedForSession = false
                                         addressUserEdited = false
                                     }
                                 }
                         )
                     }
 
-                    val isLoading = pageProgress in 1..99
+                    val isLoading = !isHome && pageProgress in 1..99
                     IconButton(
                         onClick = {
-                            if (isLoading) {
-                                activeWebView?.stopLoading()
-                                tabProgress[currentTab.id] = 100
-                            } else {
-                                activeWebView?.reload()
+                            when {
+                                isLoading -> {
+                                    activeWebView?.stopLoading()
+                                    tabProgress[currentTab.id] = 100
+                                }
+                                isHome && urlInput.isNotBlank() -> {
+                                    setUrlInputText("")
+                                }
+                                isHome -> {
+                                    if (urlFieldValue.text.isNotBlank()) navigateTo(urlFieldValue.text)
+                                }
+                                else -> activeWebView?.reload()
                             }
                         },
                         modifier = Modifier.size(28.dp)
                     ) {
                         Icon(
-                            imageVector = if (isLoading) Icons.Default.Close else Icons.Default.Refresh,
-                            contentDescription = if (isLoading) "Stop" else "Reload",
-                            tint = ObsidianColors.OffWhite,
+                            imageVector = when {
+                                isLoading -> Icons.Default.Close
+                                isHome && urlInput.isNotBlank() -> Icons.Default.Close
+                                isHome -> Icons.Default.Search
+                                else -> Icons.Default.Refresh
+                            },
+                            contentDescription = when {
+                                isLoading -> "Stop"
+                                isHome && urlInput.isNotBlank() -> "Clear"
+                                isHome -> "Search"
+                                else -> "Reload"
+                            },
+                            tint = if (isHome && urlInput.isBlank()) ObsidianColors.ElectricMint else ObsidianColors.OffWhite,
                             modifier = Modifier.size(16.dp)
                         )
                     }
@@ -2195,7 +2356,7 @@ fun SmartBrowserScreen(
                 BrowserAddressAndProgressBar()
             }
 
-        val contentBlurModifier = if (!isHome && showBrowserMenu && Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+        val contentBlurModifier = if (showBrowserMenu && Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
             Modifier.blur(14.dp)
         } else {
             Modifier
@@ -2240,6 +2401,10 @@ fun SmartBrowserScreen(
                             },
                             onPageStarted = { url ->
                                 livePageUrlRef.set(url)
+                                currentPromoteDraftIfNavigated(tabId, url)
+                                if (autofillSuggestionForTab?.first == tabId) {
+                                    autofillSuggestionForTab = null
+                                }
                                 tabCanGoBack[tabId] = tabWebViews[tabId]?.canGoBack() == true
                                 tabCanGoForward[tabId] = tabWebViews[tabId]?.canGoForward() == true
                                 tabDetectedMedia[tabId] = emptyList()
@@ -2309,6 +2474,21 @@ fun SmartBrowserScreen(
                                 if (currentAdBlockEnabled || currentAdultBlockEnabled) {
                                     injectUBlockCosmeticAndScripts(view, url, uBlockRepo)
                                 }
+                                if (!isIncognitoTab && !isBlockedInterstitial && !url.isNullOrBlank() && url != HOME_URL && url != "about:blank") {
+                                    view?.evaluateJavascript(PASSWORD_BRIDGE_JS, null)
+                                }
+                            },
+                            onCredentialsSubmitted = { pageUrl, username, password ->
+                                currentOnCredentialsSubmitted(tabId, pageUrl, username, password)
+                            },
+                            onCredentialsDraft = { pageUrl, username, password ->
+                                currentOnCredentialsDraft(tabId, pageUrl, username, password)
+                            },
+                            onUsernameDraft = { pageUrl, username ->
+                                currentOnUsernameDraft(tabId, pageUrl, username)
+                            },
+                            onLoginFormDetected = { pageUrl ->
+                                currentOnLoginFormDetected(tabId, pageUrl)
                             },
                             onHistoryUpdated = { view, updatedUrl ->
                                 tabCanGoBack[tabId] = view?.canGoBack() == true
@@ -2378,15 +2558,24 @@ fun SmartBrowserScreen(
                             onHideCustomVideoView = {
                                 customVideoView = null
                                 customVideoCallback = null
+                            },
+                            onRenderProcessCrashed = { crashedView ->
+                                tabWebViews.remove(tabId)
+                                mediaHost.unregisterWebView(tabId)
+                                (crashedView.parent as? ViewGroup)?.removeView(crashedView)
+                                runCatching { crashedView.destroy() }
+                                val reloadUrl = tabs.firstOrNull { it.id == tabId }?.url
+                                if (tabId == currentActiveTabId && !reloadUrl.isNullOrBlank() && reloadUrl != HOME_URL) {
+                                    Toast.makeText(
+                                        context,
+                                        "Web renderer recovered from crash",
+                                        Toast.LENGTH_SHORT
+                                    ).show()
+                                }
                             }
                         ).also { created ->
                             mediaHost.registerWebView(tabId, created)
                             if (currentTab.url != HOME_URL) {
-                                if (currentAdultBlockEnabled) {
-                                    uBlockRepo.ensureAdultLoadedBlocking()
-                                } else {
-                                    uBlockRepo.ensureInitializedBlocking()
-                                }
                                 if (currentAdultBlockEnabled && uBlockRepo.engine.isAdultUrl(currentTab.url)) {
                                     showAdultBlockedPage(created, currentTab.url)
                                 } else {
@@ -2437,10 +2626,9 @@ fun SmartBrowserScreen(
                 urlInput,
                 historyEntries,
                 shortcuts,
-                addressBarFocused,
-                isHome
+                addressBarFocused
             ) {
-                if (!isHome && addressBarFocused && urlInput.isNotBlank()) {
+                if (addressBarFocused && urlInput.isNotBlank()) {
                     buildAddressSuggestions(urlInput, historyEntries, shortcuts)
                 } else {
                     emptyList()
@@ -2500,34 +2688,232 @@ fun SmartBrowserScreen(
             // Minimalist Obsidian NeoPOP Landing Page when on velocity://home
             if (isHome) {
                 VelocityHomeLanding(
-                    query = homeQuery,
                     isIncognito = currentTab.isIncognito,
-                    onQueryChange = { homeQuery = it },
-                    onSubmit = { navigateTo(homeQuery) },
                     shortcuts = shortcuts,
-                    historyEntries = historyEntries,
-                    tabCount = tabs.size,
                     onShortcutClick = { shortcutUrl -> navigateTo(shortcutUrl) },
-                    onNavigateSuggestion = { suggestion ->
-                        homeQuery = suggestion
-                        navigateTo(suggestion)
-                    },
                     onDeleteShortcut = { id ->
                         shortcutsStore.deleteShortcut(id)
                         shortcuts = shortcutsStore.getShortcuts()
                     },
                     onAddShortcutClick = { showAddShortcutDialog = true },
-                    onTabSwitcherClick = { showTabSwitcher = true },
-                    onHistoryClick = {
-                        historyEntries = historyStore.getEntries()
-                        bookmarks = bookmarksStore.getBookmarks()
-                        historyInitialShowBookmarks = false
-                        showHistorySheet = true
-                    },
                     onExitBrowser = onExitBrowser
                 )
             }
             } // end blurred content Box
+
+            // Password Manager: Save Login prompt or Autofill suggestion bar (outside blur)
+            val savePrompt = pendingSaveCredential
+            val activeAutofill = autofillSuggestionForTab?.takeIf {
+                it.first == currentTab.id && !currentTab.isIncognito && !isHome && savePrompt == null
+            }?.second
+            if (savePrompt != null) {
+                val promptShape = RoundedCornerShape(10.dp)
+                Column(
+                    modifier = Modifier
+                        .align(if (bottomAddressBar) Alignment.BottomCenter else Alignment.TopCenter)
+                        .fillMaxWidth()
+                        .padding(horizontal = 10.dp, vertical = 8.dp)
+                        .zIndex(4f)
+                        .clip(promptShape)
+                        .background(ObsidianColors.ElevatedCard, promptShape)
+                        .border(1.5.dp, ObsidianColors.ElectricMint.copy(alpha = 0.7f), promptShape)
+                        .padding(horizontal = 12.dp, vertical = 10.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.Key,
+                            contentDescription = null,
+                            tint = ObsidianColors.ElectricMint,
+                            modifier = Modifier.size(17.dp)
+                        )
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = if (savePrompt.isUpdate) "UPDATE PASSWORD • ${savePrompt.host}" else "SAVE PASSWORD • ${savePrompt.host}",
+                                style = NeoPopTypography.LabelUppercase.copy(
+                                    fontSize = 10.sp,
+                                    color = ObsidianColors.PureWhite
+                                ),
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                            Text(
+                                text = savePrompt.username.ifBlank { "Saved login for ${savePrompt.host}" },
+                                style = NeoPopTypography.MetricSmall.copy(color = ObsidianColors.OffWhite),
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                        IconButton(
+                            onClick = { pendingSaveCredential = null },
+                            modifier = Modifier.size(24.dp)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.Close,
+                                contentDescription = "Dismiss",
+                                tint = ObsidianColors.MutedText,
+                                modifier = Modifier.size(16.dp)
+                            )
+                        }
+                    }
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.End,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(7.dp))
+                                .background(ObsidianColors.SubtleSurface)
+                                .border(1.dp, ObsidianColors.HairlineBorder, RoundedCornerShape(7.dp))
+                                .clickable {
+                                    passwordStore.markNeverSave(savePrompt.url)
+                                    pendingSaveCredential = null
+                                }
+                                .padding(horizontal = 12.dp, vertical = 6.dp)
+                        ) {
+                            Text(
+                                text = "NEVER",
+                                style = NeoPopTypography.LabelUppercase.copy(
+                                    fontSize = 9.5.sp,
+                                    color = ObsidianColors.MutedText
+                                )
+                            )
+                        }
+                        Spacer(modifier = Modifier.width(8.dp))
+                        Box(
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(7.dp))
+                                .background(ObsidianColors.ElectricMint)
+                                .clickable {
+                                    val savedEntry = passwordStore.upsert(
+                                        url = savePrompt.url,
+                                        username = savePrompt.username,
+                                        password = savePrompt.password
+                                    )
+                                    pendingSaveCredential = null
+                                    Toast.makeText(
+                                        context,
+                                        if (savedEntry == null) {
+                                            "Could not save password"
+                                        } else if (savePrompt.isUpdate) {
+                                            "Password updated"
+                                        } else {
+                                            "Password saved"
+                                        },
+                                        Toast.LENGTH_SHORT
+                                    ).show()
+                                }
+                                .padding(horizontal = 14.dp, vertical = 6.dp)
+                        ) {
+                            Text(
+                                text = if (savePrompt.isUpdate) "UPDATE" else "SAVE",
+                                style = NeoPopTypography.LabelUppercase.copy(
+                                    fontSize = 9.5.sp,
+                                    color = ObsidianColors.Background
+                                )
+                            )
+                        }
+                    }
+                }
+            } else if (activeAutofill != null) {
+                val pillShape = RoundedCornerShape(10.dp)
+                Row(
+                    modifier = Modifier
+                        .align(if (bottomAddressBar) Alignment.BottomCenter else Alignment.TopCenter)
+                        .fillMaxWidth()
+                        .padding(horizontal = 10.dp, vertical = 8.dp)
+                        .zIndex(4f)
+                        .clip(pillShape)
+                        .background(ObsidianColors.ElevatedCard, pillShape)
+                        .border(1.dp, ObsidianColors.ElectricMint.copy(alpha = 0.55f), pillShape)
+                        .padding(horizontal = 10.dp, vertical = 8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Icon(
+                        imageVector = Icons.Default.Key,
+                        contentDescription = null,
+                        tint = ObsidianColors.ElectricMint,
+                        modifier = Modifier.size(16.dp)
+                    )
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = activeAutofill.username.ifBlank { activeAutofill.host },
+                            style = NeoPopTypography.MetricSmall.copy(
+                                fontSize = 11.sp,
+                                color = ObsidianColors.PureWhite
+                            ),
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                        Text(
+                            text = activeAutofill.host,
+                            style = NeoPopTypography.MetricSmall.copy(
+                                fontSize = 9.5.sp,
+                                color = ObsidianColors.MutedText
+                            ),
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+                    Box(
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(7.dp))
+                            .background(ObsidianColors.SubtleSurface)
+                            .border(1.dp, ObsidianColors.HairlineBorder, RoundedCornerShape(7.dp))
+                            .clickable { showPasswordsPage = true }
+                            .padding(horizontal = 8.dp, vertical = 5.dp)
+                    ) {
+                        Text(
+                            text = "SAVED",
+                            style = NeoPopTypography.LabelUppercase.copy(
+                                fontSize = 9.sp,
+                                color = ObsidianColors.OffWhite
+                            )
+                        )
+                    }
+                    Box(
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(7.dp))
+                            .background(ObsidianColors.ElectricMint)
+                            .clickable {
+                                activeWebView?.evaluateJavascript(
+                                    BrowserPasswordStore.buildAutofillCredentialsJs(
+                                        username = activeAutofill.username,
+                                        password = activeAutofill.password
+                                    ),
+                                    null
+                                )
+                                autofillSuggestionForTab = null
+                            }
+                            .padding(horizontal = 10.dp, vertical = 5.dp)
+                    ) {
+                        Text(
+                            text = "AUTOFILL",
+                            style = NeoPopTypography.LabelUppercase.copy(
+                                fontSize = 9.sp,
+                                color = ObsidianColors.Background
+                            )
+                        )
+                    }
+                    IconButton(
+                        onClick = { autofillSuggestionForTab = null },
+                        modifier = Modifier.size(22.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.Close,
+                            contentDescription = "Dismiss",
+                            tint = ObsidianColors.MutedText,
+                            modifier = Modifier.size(14.dp)
+                        )
+                    }
+                }
+            }
 
             if (showFindInPage && !isHome) {
                 BrowserFindInPageBar(
@@ -2835,6 +3221,18 @@ fun SmartBrowserScreen(
                                                     .background(ObsidianColors.ElectricMint, BrowserPillShape)
                                                     .padding(horizontal = 6.dp, vertical = 2.dp)
                                             )
+                                            if (!mediaItem.resolution.isNullOrBlank()) {
+                                                Text(
+                                                    text = mediaItem.resolution.uppercase(),
+                                                    style = NeoPopTypography.LabelUppercase.copy(
+                                                        color = ObsidianColors.Background
+                                                    ),
+                                                    modifier = Modifier
+                                                        .clip(BrowserPillShape)
+                                                        .background(ObsidianColors.NeoGold, BrowserPillShape)
+                                                        .padding(horizontal = 6.dp, vertical = 2.dp)
+                                                )
+                                            }
                                             Text(
                                                 text = mediaItem.fileName,
                                                 style = NeoPopTypography.MetricSmall.copy(
@@ -2845,8 +3243,19 @@ fun SmartBrowserScreen(
                                             )
                                         }
                                         Spacer(modifier = Modifier.height(4.dp))
+                                        val hostText = runCatching {
+                                            URI(mediaItem.url).host?.removePrefix("www.")
+                                        }.getOrNull()?.takeIf { it.isNotBlank() }
+                                        val extOrMime = mediaItem.mimeType?.substringAfter('/')?.uppercase()
+                                            ?: mediaItem.url.substringBefore('?').substringBefore('#')
+                                                .substringAfterLast('.', "").uppercase().takeIf { it.length in 2..5 }
+                                        val subtitle = listOfNotNull(
+                                            mediaItem.resolution?.uppercase(),
+                                            extOrMime,
+                                            hostText
+                                        ).distinct().joinToString(" • ").ifBlank { mediaItem.url }
                                         Text(
-                                            text = mediaItem.url,
+                                            text = subtitle,
                                             style = NeoPopTypography.MetricSmall.copy(
                                                 color = ObsidianColors.MutedText
                                             ),
@@ -2953,14 +3362,22 @@ fun SmartBrowserScreen(
                 )
             }
 
-            // Full-width flush, tight modern context menu with frosted blur backdrop
-            if (!isHome && showBrowserMenu) {
-                val livePageUrl = activeWebView?.url?.takeIf {
-                    it.isNotBlank() && it != "about:blank"
-                } ?: currentTab.url
-                val livePageTitle = activeWebView?.title?.takeIf { it.isNotBlank() } ?: currentTab.title
-                val isBookmarked = remember(livePageUrl, bookmarks) {
-                    bookmarksStore.isBookmarked(livePageUrl)
+            // Full-width flush, organized grid Browser Menu (top identity card preserved)
+            if (showBrowserMenu) {
+                val livePageUrl = if (isHome) {
+                    HOME_URL
+                } else {
+                    activeWebView?.url?.takeIf {
+                        it.isNotBlank() && it != "about:blank"
+                    } ?: currentTab.url
+                }
+                val livePageTitle = if (isHome) {
+                    "Velocity Home"
+                } else {
+                    activeWebView?.title?.takeIf { it.isNotBlank() } ?: currentTab.title
+                }
+                val isBookmarked = remember(livePageUrl, bookmarks, isHome) {
+                    !isHome && bookmarksStore.isBookmarked(livePageUrl)
                 }
 
                 Box(
@@ -2975,21 +3392,25 @@ fun SmartBrowserScreen(
                         modifier = Modifier
                             .align(if (bottomAddressBar) Alignment.BottomCenter else Alignment.TopCenter)
                             .fillMaxWidth()
-                            .background(ObsidianColors.ElevatedCard.copy(alpha = 0.96f))
+                            .background(ObsidianColors.ElevatedCard.copy(alpha = 0.97f))
                             .clickable(enabled = false) {}
                     ) {
                         if (bottomAddressBar) {
                             HorizontalDivider(color = ObsidianColors.HairlineBorder, thickness = 1.dp)
                         }
                         val capsuleShape = RoundedCornerShape(10.dp)
-                        val hostLabel = BrowserFaviconCache.hostForUrl(livePageUrl) ?: livePageUrl
+                        val hostLabel = if (isHome) {
+                            if (currentTab.isIncognito) "Private Session" else "Speed Dial"
+                        } else {
+                            BrowserFaviconCache.hostForUrl(livePageUrl) ?: livePageUrl
+                        }
                         Column(
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .padding(horizontal = 10.dp, vertical = 9.dp),
+                                .padding(horizontal = 10.dp, vertical = 10.dp),
                             verticalArrangement = Arrangement.spacedBy(8.dp)
                         ) {
-                            // 1. Page Identity Strip with nested quick page actions
+                            // 1. Page Identity Strip (unchanged top bar layout)
                             Row(
                                 modifier = Modifier
                                     .fillMaxWidth()
@@ -3001,7 +3422,7 @@ fun SmartBrowserScreen(
                                 horizontalArrangement = Arrangement.spacedBy(8.dp)
                             ) {
                                 WebsiteFavicon(
-                                    url = livePageUrl,
+                                    url = if (isHome) "" else livePageUrl,
                                     fallbackTint = if (currentTab.isIncognito) incognitoAccent else ObsidianColors.ElectricMint,
                                     size = 20.dp
                                 )
@@ -3026,6 +3447,7 @@ fun SmartBrowserScreen(
                                     )
                                 }
                                 IconButton(
+                                    enabled = !isHome,
                                     onClick = {
                                         showBrowserMenu = false
                                         val added = bookmarksStore.toggleBookmark(livePageUrl, livePageTitle)
@@ -3041,11 +3463,16 @@ fun SmartBrowserScreen(
                                     Icon(
                                         imageVector = if (isBookmarked) Icons.Default.Bookmark else Icons.Default.BookmarkBorder,
                                         contentDescription = if (isBookmarked) "Remove bookmark" else "Bookmark",
-                                        tint = if (isBookmarked) ObsidianColors.NeoGold else ObsidianColors.OffWhite,
+                                        tint = when {
+                                            isHome -> ObsidianColors.SubtleText
+                                            isBookmarked -> ObsidianColors.NeoGold
+                                            else -> ObsidianColors.OffWhite
+                                        },
                                         modifier = Modifier.size(18.dp)
                                     )
                                 }
                                 IconButton(
+                                    enabled = !isHome,
                                     onClick = {
                                         showBrowserMenu = false
                                         copyPageLink(context, livePageUrl)
@@ -3055,11 +3482,12 @@ fun SmartBrowserScreen(
                                     Icon(
                                         imageVector = Icons.Default.ContentCopy,
                                         contentDescription = "Copy URL",
-                                        tint = ObsidianColors.OffWhite,
+                                        tint = if (isHome) ObsidianColors.SubtleText else ObsidianColors.OffWhite,
                                         modifier = Modifier.size(16.dp)
                                     )
                                 }
                                 IconButton(
+                                    enabled = !isHome,
                                     onClick = {
                                         showBrowserMenu = false
                                         sharePageLink(context, livePageUrl, livePageTitle)
@@ -3069,7 +3497,7 @@ fun SmartBrowserScreen(
                                     Icon(
                                         imageVector = Icons.Default.Share,
                                         contentDescription = "Share link",
-                                        tint = ObsidianColors.OffWhite,
+                                        tint = if (isHome) ObsidianColors.SubtleText else ObsidianColors.OffWhite,
                                         modifier = Modifier.size(16.dp)
                                     )
                                 }
@@ -3089,224 +3517,139 @@ fun SmartBrowserScreen(
                                 }
                             }
 
-                            // 2. Asymmetric Split Row: Tabs (New Tab | Incognito) & Library (History | Bookmarks)
+                            // 2. Symmetrical 4-Column Row 1: Tabs & Library
                             Row(
                                 modifier = Modifier.fillMaxWidth(),
-                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                horizontalArrangement = Arrangement.spacedBy(7.dp)
                             ) {
-                                Row(
-                                    modifier = Modifier
-                                        .weight(1.2f)
-                                        .clip(capsuleShape)
-                                        .background(ObsidianColors.SubtleSurface, capsuleShape)
-                                        .border(1.dp, ObsidianColors.HairlineBorder, capsuleShape),
-                                    verticalAlignment = Alignment.CenterVertically
-                                ) {
-                                    BrowserMenuSegment(
-                                        icon = Icons.Default.Add,
-                                        label = "New Tab",
-                                        accent = ObsidianColors.ElectricMint,
-                                        modifier = Modifier.weight(1f),
-                                        onClick = {
-                                            showBrowserMenu = false
-                                            openNewTab(false)
-                                        }
-                                    )
-                                    Box(
-                                        modifier = Modifier
-                                            .width(1.dp)
-                                            .height(22.dp)
-                                            .background(ObsidianColors.HairlineBorder)
-                                    )
-                                    BrowserMenuSegment(
-                                        icon = Icons.Default.VisibilityOff,
-                                        label = "Private",
-                                        accent = incognitoAccent,
-                                        active = currentTab.isIncognito,
-                                        modifier = Modifier.weight(0.95f),
-                                        onClick = {
-                                            showBrowserMenu = false
-                                            openNewTab(true)
-                                        }
-                                    )
-                                }
-
-                                Row(
-                                    modifier = Modifier
-                                        .weight(1f)
-                                        .clip(capsuleShape)
-                                        .background(ObsidianColors.SubtleSurface, capsuleShape)
-                                        .border(1.dp, ObsidianColors.HairlineBorder, capsuleShape),
-                                    verticalAlignment = Alignment.CenterVertically
-                                ) {
-                                    BrowserMenuSegment(
-                                        icon = Icons.Default.History,
-                                        label = "History",
-                                        accent = ObsidianColors.OffWhite,
-                                        modifier = Modifier.weight(1f),
-                                        onClick = {
-                                            showBrowserMenu = false
-                                            historyEntries = historyStore.getEntries()
-                                            bookmarks = bookmarksStore.getBookmarks()
-                                            historyInitialShowBookmarks = false
-                                            showHistorySheet = true
-                                        }
-                                    )
-                                    Box(
-                                        modifier = Modifier
-                                            .width(1.dp)
-                                            .height(22.dp)
-                                            .background(ObsidianColors.HairlineBorder)
-                                    )
-                                    Box(
-                                        modifier = Modifier
-                                            .clickable {
-                                                showBrowserMenu = false
-                                                historyEntries = historyStore.getEntries()
-                                                bookmarks = bookmarksStore.getBookmarks()
-                                                historyInitialShowBookmarks = true
-                                                showHistorySheet = true
-                                            }
-                                            .padding(horizontal = 11.dp, vertical = 10.dp),
-                                        contentAlignment = Alignment.Center
-                                    ) {
-                                        Icon(
-                                            imageVector = Icons.Default.Bookmarks,
-                                            contentDescription = "Bookmarks",
-                                            tint = ObsidianColors.NeoGold,
-                                            modifier = Modifier.size(16.dp)
-                                        )
+                                BrowserMenuGridTile(
+                                    icon = Icons.Default.Add,
+                                    label = "New Tab",
+                                    accent = ObsidianColors.ElectricMint,
+                                    modifier = Modifier.weight(1f),
+                                    onClick = {
+                                        showBrowserMenu = false
+                                        openNewTab(false)
                                     }
-                                }
+                                )
+                                BrowserMenuGridTile(
+                                    icon = Icons.Default.VisibilityOff,
+                                    label = "Private",
+                                    accent = incognitoAccent,
+                                    active = currentTab.isIncognito,
+                                    modifier = Modifier.weight(1f),
+                                    onClick = {
+                                        showBrowserMenu = false
+                                        openNewTab(true)
+                                    }
+                                )
+                                BrowserMenuGridTile(
+                                    icon = Icons.Default.History,
+                                    label = "History",
+                                    accent = ObsidianColors.OffWhite,
+                                    modifier = Modifier.weight(1f),
+                                    onClick = {
+                                        showBrowserMenu = false
+                                        historyEntries = historyStore.getEntries()
+                                        bookmarks = bookmarksStore.getBookmarks()
+                                        historyInitialShowBookmarks = false
+                                        showHistorySheet = true
+                                    }
+                                )
+                                BrowserMenuGridTile(
+                                    icon = Icons.Default.Bookmarks,
+                                    label = "Bookmarks",
+                                    accent = ObsidianColors.NeoGold,
+                                    modifier = Modifier.weight(1f),
+                                    onClick = {
+                                        showBrowserMenu = false
+                                        historyEntries = historyStore.getEntries()
+                                        bookmarks = bookmarksStore.getBookmarks()
+                                        historyInitialShowBookmarks = true
+                                        showHistorySheet = true
+                                    }
+                                )
                             }
 
-                            // 3. Asymmetric Media & Capture Strip: (Sniffer | Grabber) + (PDF | Shortcut)
+                            // 3. Symmetrical 4-Column Row 2: Capture, Tools & Passwords
                             Row(
                                 modifier = Modifier.fillMaxWidth(),
-                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                horizontalArrangement = Arrangement.spacedBy(7.dp)
                             ) {
-                                Row(
-                                    modifier = Modifier
-                                        .weight(1.3f)
-                                        .clip(capsuleShape)
-                                        .background(
-                                            if (totalSnifferCount > 0) ObsidianColors.ElectricMint.copy(alpha = 0.08f)
-                                            else ObsidianColors.SubtleSurface,
-                                            capsuleShape
-                                        )
-                                        .border(
-                                            1.dp,
-                                            if (totalSnifferCount > 0) ObsidianColors.ElectricMint.copy(alpha = 0.45f)
-                                            else ObsidianColors.HairlineBorder,
-                                            capsuleShape
-                                        ),
-                                    verticalAlignment = Alignment.CenterVertically
-                                ) {
-                                    BrowserMenuSegment(
-                                        icon = Icons.Default.Sensors,
-                                        label = "Sniffer",
-                                        accent = ObsidianColors.ElectricMint,
-                                        enabled = canGrabMedia,
-                                        badgeCount = totalSnifferCount,
-                                        modifier = Modifier.weight(1f),
-                                        onClick = {
-                                            showBrowserMenu = false
-                                            showDetectedMediaSheet = true
-                                        }
-                                    )
-                                    Box(
-                                        modifier = Modifier
-                                            .width(1.dp)
-                                            .height(22.dp)
-                                            .background(ObsidianColors.HairlineBorder)
-                                    )
-                                    BrowserMenuSegment(
-                                        icon = Icons.Default.TravelExplore,
-                                        label = "Grabber",
-                                        accent = ObsidianColors.CellularCyan,
-                                        enabled = !isHome,
-                                        modifier = Modifier.weight(1f),
-                                        onClick = {
-                                            showBrowserMenu = false
-                                            focusManager.clearFocus()
-                                            showGrabberSheet = true
-                                            if (grabberItems.isEmpty() && !grabberProgress.isRunning) {
-                                                startGrabberCrawl(grabberDepth)
-                                            }
-                                        }
-                                    )
-                                }
-
-                                Row(
-                                    modifier = Modifier
-                                        .weight(0.85f)
-                                        .clip(capsuleShape)
-                                        .background(ObsidianColors.SubtleSurface, capsuleShape)
-                                        .border(1.dp, ObsidianColors.HairlineBorder, capsuleShape),
-                                    verticalAlignment = Alignment.CenterVertically
-                                ) {
-                                    BrowserMenuSegment(
-                                        icon = Icons.Default.PictureAsPdf,
-                                        label = "PDF",
-                                        accent = ObsidianColors.NeoGold,
-                                        modifier = Modifier.weight(1f),
-                                        onClick = {
-                                            showBrowserMenu = false
-                                            savePageAsPdf(context, activeWebView, livePageTitle)
-                                        }
-                                    )
-                                    Box(
-                                        modifier = Modifier
-                                            .width(1.dp)
-                                            .height(22.dp)
-                                            .background(ObsidianColors.HairlineBorder)
-                                    )
-                                    Box(
-                                        modifier = Modifier
-                                            .clickable {
-                                                showBrowserMenu = false
-                                                val titleForShortcut = livePageTitle
-                                                    .ifBlank { BrowserFaviconCache.hostForUrl(livePageUrl) ?: livePageUrl }
-                                                    .take(24)
-                                                shortcutsStore.addShortcut(titleForShortcut, livePageUrl)
-                                                shortcuts = shortcutsStore.getShortcuts()
-                                                Toast.makeText(context, "Added to shortcuts", Toast.LENGTH_SHORT).show()
-                                            }
-                                            .padding(horizontal = 11.dp, vertical = 10.dp),
-                                        contentAlignment = Alignment.Center
-                                    ) {
-                                        Icon(
-                                            imageVector = Icons.Default.AddLink,
-                                            contentDescription = "Add Shortcut",
-                                            tint = ObsidianColors.ElectricMint,
-                                            modifier = Modifier.size(16.dp)
-                                        )
+                                BrowserMenuGridTile(
+                                    icon = Icons.Default.Sensors,
+                                    label = "Sniffer",
+                                    accent = ObsidianColors.ElectricMint,
+                                    enabled = canGrabMedia,
+                                    badgeCount = totalSnifferCount,
+                                    modifier = Modifier.weight(1f),
+                                    onClick = {
+                                        showBrowserMenu = false
+                                        showDetectedMediaSheet = true
                                     }
-                                }
+                                )
+                                BrowserMenuGridTile(
+                                    icon = Icons.Default.TravelExplore,
+                                    label = "Grabber",
+                                    accent = ObsidianColors.CellularCyan,
+                                    enabled = !isHome,
+                                    modifier = Modifier.weight(1f),
+                                    onClick = {
+                                        showBrowserMenu = false
+                                        focusManager.clearFocus()
+                                        showGrabberSheet = true
+                                        if (grabberItems.isEmpty() && !grabberProgress.isRunning) {
+                                            startGrabberCrawl(grabberDepth)
+                                        }
+                                    }
+                                )
+                                BrowserMenuGridTile(
+                                    icon = Icons.Default.PictureAsPdf,
+                                    label = "Save PDF",
+                                    accent = ObsidianColors.NeoGold,
+                                    enabled = !isHome,
+                                    modifier = Modifier.weight(1f),
+                                    onClick = {
+                                        showBrowserMenu = false
+                                        savePageAsPdf(context, activeWebView, livePageTitle)
+                                    }
+                                )
+                                BrowserMenuGridTile(
+                                    icon = Icons.Default.Key,
+                                    label = "Passwords",
+                                    accent = ObsidianColors.ElectricMint,
+                                    modifier = Modifier.weight(1f),
+                                    onClick = {
+                                        showBrowserMenu = false
+                                        showPasswordsPage = true
+                                    }
+                                )
                             }
 
-                            // 4. Compact Pill Toggles (Find • Desktop • uBlock • Dark)
+                            // 4. Symmetrical 4-Column Row 3: Page & Shield Toggles
                             Row(
                                 modifier = Modifier.fillMaxWidth(),
-                                horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                horizontalArrangement = Arrangement.spacedBy(7.dp)
                             ) {
-                                BrowserMenuToggleChip(
+                                BrowserMenuGridTile(
                                     icon = Icons.Default.FindInPage,
                                     label = "Find",
                                     accent = ObsidianColors.CellularCyan,
                                     active = showFindInPage,
+                                    enabled = !isHome,
                                     modifier = Modifier.weight(1f),
                                     onClick = {
                                         showBrowserMenu = false
                                         showFindInPage = true
                                     }
                                 )
-                                BrowserMenuToggleChip(
+                                BrowserMenuGridTile(
                                     icon = Icons.Default.DesktopWindows,
                                     label = "Desktop",
                                     accent = ObsidianColors.ElectricMint,
                                     active = desktopMode,
-                                    modifier = Modifier.weight(1.1f),
+                                    enabled = !isHome,
+                                    modifier = Modifier.weight(1f),
                                     onClick = {
                                         showBrowserMenu = false
                                         val nextDesktop = !desktopMode
@@ -3325,12 +3668,12 @@ fun SmartBrowserScreen(
                                         }
                                     }
                                 )
-                                BrowserMenuToggleChip(
+                                BrowserMenuGridTile(
                                     icon = Icons.Default.Shield,
                                     label = "uBlock",
                                     accent = ObsidianColors.ElectricMint,
                                     active = effectiveAdBlockEnabled,
-                                    modifier = Modifier.weight(1.05f),
+                                    modifier = Modifier.weight(1f),
                                     onClick = {
                                         showBrowserMenu = false
                                         val next = !effectiveAdBlockEnabled
@@ -3340,12 +3683,12 @@ fun SmartBrowserScreen(
                                         activeWebView?.reload()
                                     }
                                 )
-                                BrowserMenuToggleChip(
+                                BrowserMenuGridTile(
                                     icon = Icons.Default.DarkMode,
                                     label = "Dark",
                                     accent = ObsidianColors.CellularCyan,
                                     active = effectiveForceDarkWeb,
-                                    modifier = Modifier.weight(0.95f),
+                                    modifier = Modifier.weight(1f),
                                     onClick = {
                                         showBrowserMenu = false
                                         val next = !effectiveForceDarkWeb
@@ -3355,21 +3698,26 @@ fun SmartBrowserScreen(
                                 )
                             }
 
-                            // 5. Sleek Bottom Utility Strip (Clear Data ... Downloads · Settings)
+                            // 5. Balanced Utility Footer (Clear Data • Shortcut • Downloads • Settings)
                             Row(
                                 modifier = Modifier.fillMaxWidth(),
                                 verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                horizontalArrangement = Arrangement.spacedBy(7.dp)
                             ) {
                                 Row(
                                     modifier = Modifier
-                                        .clip(RoundedCornerShape(8.dp))
-                                        .background(ObsidianColors.CoralRed.copy(alpha = 0.09f))
+                                        .clip(RoundedCornerShape(9.dp))
+                                        .background(ObsidianColors.CoralRed.copy(alpha = 0.11f))
+                                        .border(
+                                            1.dp,
+                                            ObsidianColors.CoralRed.copy(alpha = 0.35f),
+                                            RoundedCornerShape(9.dp)
+                                        )
                                         .clickable {
                                             showBrowserMenu = false
                                             showClearDataDialog = true
                                         }
-                                        .padding(horizontal = 10.dp, vertical = 7.dp),
+                                        .padding(horizontal = 10.dp, vertical = 8.dp),
                                     verticalAlignment = Alignment.CenterVertically,
                                     horizontalArrangement = Arrangement.spacedBy(5.dp)
                                 ) {
@@ -3387,17 +3735,59 @@ fun SmartBrowserScreen(
                                         )
                                     )
                                 }
+
+                                if (!isHome) {
+                                    Row(
+                                        modifier = Modifier
+                                            .clip(RoundedCornerShape(9.dp))
+                                            .background(ObsidianColors.SubtleSurface)
+                                            .border(1.dp, ObsidianColors.HairlineBorder, RoundedCornerShape(9.dp))
+                                            .clickable {
+                                                showBrowserMenu = false
+                                                val titleForShortcut = livePageTitle
+                                                    .ifBlank { BrowserFaviconCache.hostForUrl(livePageUrl) ?: livePageUrl }
+                                                    .take(24)
+                                                shortcutsStore.addShortcut(titleForShortcut, livePageUrl)
+                                                shortcuts = shortcutsStore.getShortcuts()
+                                                Toast.makeText(context, "Added to shortcuts", Toast.LENGTH_SHORT).show()
+                                            }
+                                            .padding(horizontal = 10.dp, vertical = 8.dp),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(5.dp)
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.Default.AddLink,
+                                            contentDescription = "Add Shortcut",
+                                            tint = ObsidianColors.ElectricMint,
+                                            modifier = Modifier.size(15.dp)
+                                        )
+                                        Text(
+                                            text = "Pin",
+                                            style = NeoPopTypography.MetricSmall.copy(
+                                                fontSize = 10.sp,
+                                                color = ObsidianColors.OffWhite
+                                            )
+                                        )
+                                    }
+                                }
+
                                 Spacer(modifier = Modifier.weight(1f))
+
                                 if (onExitBrowser != null) {
                                     Row(
                                         modifier = Modifier
-                                            .clip(RoundedCornerShape(8.dp))
+                                            .clip(RoundedCornerShape(9.dp))
                                             .background(ObsidianColors.ElectricMint.copy(alpha = 0.12f))
+                                            .border(
+                                                1.dp,
+                                                ObsidianColors.ElectricMint.copy(alpha = 0.35f),
+                                                RoundedCornerShape(9.dp)
+                                            )
                                             .clickable {
                                                 showBrowserMenu = false
                                                 onExitBrowser()
                                             }
-                                            .padding(horizontal = 10.dp, vertical = 7.dp),
+                                            .padding(horizontal = 10.dp, vertical = 8.dp),
                                         verticalAlignment = Alignment.CenterVertically,
                                         horizontalArrangement = Arrangement.spacedBy(5.dp)
                                     ) {
@@ -3416,23 +3806,26 @@ fun SmartBrowserScreen(
                                         )
                                     }
                                 }
+
                                 if (onOpenSettings != null) {
-                                    Box(
+                                    Row(
                                         modifier = Modifier
-                                            .size(30.dp)
-                                            .clip(RoundedCornerShape(8.dp))
+                                            .clip(RoundedCornerShape(9.dp))
                                             .background(ObsidianColors.SubtleSurface)
+                                            .border(1.dp, ObsidianColors.HairlineBorder, RoundedCornerShape(9.dp))
                                             .clickable {
                                                 showBrowserMenu = false
                                                 onOpenSettings()
-                                            },
-                                        contentAlignment = Alignment.Center
+                                            }
+                                            .padding(horizontal = 10.dp, vertical = 8.dp),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(5.dp)
                                     ) {
                                         Icon(
                                             imageVector = Icons.Default.Settings,
                                             contentDescription = "Settings",
                                             tint = ObsidianColors.OffWhite,
-                                            modifier = Modifier.size(16.dp)
+                                            modifier = Modifier.size(15.dp)
                                         )
                                     }
                                 }
@@ -3592,6 +3985,30 @@ fun SmartBrowserScreen(
             }
         }
 
+        androidx.compose.animation.AnimatedVisibility(
+            visible = showPasswordsPage,
+            enter = fadeIn(tween(150)) + androidx.compose.animation.slideInHorizontally(tween(180)) { it / 10 },
+            exit = fadeOut(tween(130)) + androidx.compose.animation.slideOutHorizontally(tween(150)) { it / 10 },
+            modifier = Modifier
+                .fillMaxSize()
+                .zIndex(8.5f)
+        ) {
+            PasswordsScreen(
+                onBack = { showPasswordsPage = false },
+                pageUrlForHighlight = if (isHome) null else currentTab.url,
+                onFillCredential = { entry ->
+                    activeWebView?.evaluateJavascript(
+                        BrowserPasswordStore.buildAutofillCredentialsJs(
+                            username = entry.username,
+                            password = entry.password
+                        ),
+                        null
+                    )
+                    autofillSuggestionForTab = null
+                }
+            )
+        }
+
         if (showClearDataDialog) {
             ClearBrowsingDataDialog(
                 onDismiss = { showClearDataDialog = false },
@@ -3707,8 +4124,16 @@ private fun SwipeDismissPopupSheet(
     }
 }
 
+private data class PendingPasswordPrompt(
+    val url: String,
+    val host: String,
+    val username: String,
+    val password: String,
+    val isUpdate: Boolean
+)
+
 @Composable
-private fun BrowserMenuSegment(
+private fun BrowserMenuGridTile(
     icon: androidx.compose.ui.graphics.vector.ImageVector,
     label: String,
     accent: Color,
@@ -3718,35 +4143,62 @@ private fun BrowserMenuSegment(
     badgeCount: Int = 0,
     onClick: () -> Unit
 ) {
-    val contentColor = when {
-        !enabled -> ObsidianColors.SubtleText
-        active || badgeCount > 0 -> accent
-        else -> ObsidianColors.OffWhite
-    }
-    Row(
+    val tileShape = RoundedCornerShape(10.dp)
+    val highlighted = active || badgeCount > 0
+    Box(
         modifier = modifier
+            .clip(tileShape)
+            .background(
+                when {
+                    !enabled -> ObsidianColors.SubtleSurface.copy(alpha = 0.55f)
+                    highlighted -> accent.copy(alpha = 0.14f)
+                    else -> ObsidianColors.SubtleSurface
+                },
+                tileShape
+            )
+            .border(
+                1.dp,
+                when {
+                    !enabled -> ObsidianColors.HairlineBorder.copy(alpha = 0.5f)
+                    highlighted -> accent.copy(alpha = 0.55f)
+                    else -> ObsidianColors.HairlineBorder
+                },
+                tileShape
+            )
             .clickable(enabled = enabled, onClick = onClick)
-            .padding(horizontal = 8.dp, vertical = 10.dp),
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.Center
+            .padding(horizontal = 4.dp, vertical = 9.dp),
+        contentAlignment = Alignment.Center
     ) {
-        Icon(
-            imageVector = icon,
-            contentDescription = label,
-            tint = if (enabled) accent else ObsidianColors.SubtleText,
-            modifier = Modifier.size(16.dp)
-        )
-        Spacer(modifier = Modifier.width(5.dp))
-        Text(
-            text = label,
-            style = NeoPopTypography.MetricSmall.copy(fontSize = 10.sp, color = contentColor),
-            maxLines = 1,
-            overflow = TextOverflow.Ellipsis
-        )
+        Column(
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.spacedBy(4.dp)
+        ) {
+            Icon(
+                imageVector = icon,
+                contentDescription = label,
+                tint = if (enabled) accent else ObsidianColors.SubtleText,
+                modifier = Modifier.size(18.dp)
+            )
+            Text(
+                text = label,
+                style = NeoPopTypography.MetricSmall.copy(
+                    fontSize = 9.5.sp,
+                    color = when {
+                        !enabled -> ObsidianColors.SubtleText
+                        highlighted -> accent
+                        else -> ObsidianColors.OffWhite
+                    }
+                ),
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                textAlign = TextAlign.Center
+            )
+        }
         if (badgeCount > 0) {
-            Spacer(modifier = Modifier.width(4.dp))
             Box(
                 modifier = Modifier
+                    .align(Alignment.TopEnd)
+                    .padding(top = 4.dp, end = 4.dp)
                     .clip(BrowserPillShape)
                     .background(accent, BrowserPillShape)
                     .padding(horizontal = 4.dp, vertical = 1.dp)
@@ -3761,52 +4213,6 @@ private fun BrowserMenuSegment(
                 )
             }
         }
-    }
-}
-
-@Composable
-private fun BrowserMenuToggleChip(
-    icon: androidx.compose.ui.graphics.vector.ImageVector,
-    label: String,
-    accent: Color,
-    active: Boolean,
-    modifier: Modifier = Modifier,
-    onClick: () -> Unit
-) {
-    val chipShape = RoundedCornerShape(8.dp)
-    Row(
-        modifier = modifier
-            .clip(chipShape)
-            .background(
-                if (active) accent.copy(alpha = 0.14f) else ObsidianColors.SubtleSurface,
-                chipShape
-            )
-            .border(
-                1.dp,
-                if (active) accent.copy(alpha = 0.55f) else ObsidianColors.HairlineBorder,
-                chipShape
-            )
-            .clickable(onClick = onClick)
-            .padding(horizontal = 6.dp, vertical = 7.dp),
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.Center
-    ) {
-        Icon(
-            imageVector = icon,
-            contentDescription = label,
-            tint = if (active) accent else ObsidianColors.MutedText,
-            modifier = Modifier.size(14.dp)
-        )
-        Spacer(modifier = Modifier.width(4.dp))
-        Text(
-            text = label,
-            style = NeoPopTypography.MetricSmall.copy(
-                fontSize = 9.5.sp,
-                color = if (active) accent else ObsidianColors.OffWhite
-            ),
-            maxLines = 1,
-            overflow = TextOverflow.Ellipsis
-        )
     }
 }
 
@@ -3868,21 +4274,21 @@ private fun AndroidTabSwitcherOverlay(
 
     SwipeDismissPopupSheet(
         onDismiss = onDismiss,
-        heightFraction = 0.64f,
+        heightFraction = 0.72f,
         horizontalPaddingDp = 12,
         bottomPaddingDp = 14
     ) {
-        // Segmented Standard vs Private Space Tabs + New/Close actions
+        // Segmented Standard vs Private Space Tabs (swipe card to dismiss)
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(horizontal = 12.dp, vertical = 8.dp),
+                .padding(horizontal = 12.dp, vertical = 10.dp),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.SpaceBetween
         ) {
             Row(
                 verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(6.dp)
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
             ) {
                 Row(
                     modifier = Modifier
@@ -3935,34 +4341,6 @@ private fun AndroidTabSwitcherOverlay(
                             fontSize = 10.sp,
                             color = if (onPrivatePage) ObsidianColors.Background else incognitoAccent
                         )
-                    )
-                }
-            }
-
-            Row(
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(4.dp)
-            ) {
-                IconButton(
-                    onClick = { if (onPrivatePage) onNewIncognitoTab() else onNewTab() },
-                    modifier = Modifier.size(30.dp)
-                ) {
-                    Icon(
-                        imageVector = Icons.Default.Add,
-                        contentDescription = if (onPrivatePage) "New private tab" else "New tab",
-                        tint = if (onPrivatePage) incognitoAccent else ObsidianColors.ElectricMint,
-                        modifier = Modifier.size(19.dp)
-                    )
-                }
-                IconButton(
-                    onClick = onDismiss,
-                    modifier = Modifier.size(30.dp)
-                ) {
-                    Icon(
-                        imageVector = Icons.Default.Close,
-                        contentDescription = "Close tab switcher",
-                        tint = ObsidianColors.OffWhite,
-                        modifier = Modifier.size(18.dp)
                     )
                 }
             }
@@ -4046,66 +4424,92 @@ private fun AndroidTabSwitcherOverlay(
                                 }
                         }
                         val previewBitmap = tabThumbnails[tab.id]
-                        Column(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .height(132.dp)
-                                .clip(BrowserSurfaceShape)
-                                .background(ObsidianColors.Background, BrowserSurfaceShape)
-                                .border(
-                                    width = if (isSelected) 2.dp else 1.dp,
-                                    color = if (isSelected) accentColor else ObsidianColors.HairlineBorder,
-                                    shape = BrowserSurfaceShape
-                                )
-                                .clickable { onSelectTabById(tab.id) }
-                        ) {
-                            Row(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .background(if (isSelected) ObsidianColors.SubtleSurface else ObsidianColors.ElevatedCard)
-                                    .padding(start = 8.dp, end = 6.dp, top = 7.dp, bottom = 7.dp),
-                                verticalAlignment = Alignment.CenterVertically
-                            ) {
-                                when {
-                                    tab.isIncognito -> Icon(
-                                        imageVector = Icons.Default.VisibilityOff,
-                                        contentDescription = null,
-                                        tint = incognitoAccent,
-                                        modifier = Modifier.size(14.dp)
-                                    )
-                                    tab.url == HOME_URL -> Icon(
-                                        imageVector = Icons.Default.Home,
-                                        contentDescription = null,
-                                        tint = if (isSelected) ObsidianColors.ElectricMint else ObsidianColors.MutedText,
-                                        modifier = Modifier.size(14.dp)
-                                    )
-                                    else -> WebsiteFavicon(
-                                        url = tab.url,
-                                        fallbackTint = if (isSelected) ObsidianColors.ElectricMint else ObsidianColors.MutedText,
-                                        size = 14.dp
+                        val haptic = LocalHapticFeedback.current
+                        val dismissState = rememberSwipeToDismissBoxState(
+                            confirmValueChange = { value ->
+                                if (value != SwipeToDismissBoxValue.Settled) {
+                                    haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                                    onCloseTabById(tab.id)
+                                    true
+                                } else {
+                                    false
+                                }
+                            },
+                            positionalThreshold = { totalDistance -> totalDistance * 0.35f }
+                        )
+                        SwipeToDismissBox(
+                            state = dismissState,
+                            enableDismissFromStartToEnd = true,
+                            enableDismissFromEndToStart = true,
+                            backgroundContent = {
+                                Box(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .height(176.dp)
+                                        .clip(BrowserSurfaceShape)
+                                        .background(ObsidianColors.CoralRed.copy(alpha = 0.22f), BrowserSurfaceShape)
+                                        .border(1.dp, ObsidianColors.CoralRed.copy(alpha = 0.55f), BrowserSurfaceShape),
+                                    contentAlignment = Alignment.Center
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Default.DeleteSweep,
+                                        contentDescription = "Dismiss tab",
+                                        tint = ObsidianColors.CoralRed,
+                                        modifier = Modifier.size(22.dp)
                                     )
                                 }
-                                Spacer(modifier = Modifier.width(6.dp))
-                                Text(
-                                    text = headerTitle,
-                                    style = NeoPopTypography.MetricSmall.copy(
-                                        color = if (isSelected) ObsidianColors.PureWhite else ObsidianColors.OffWhite
-                                    ),
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis,
-                                    modifier = Modifier.weight(1f)
-                                )
-                                Spacer(modifier = Modifier.width(4.dp))
-                                Icon(
-                                    imageVector = Icons.Default.Close,
-                                    contentDescription = "Close tab",
-                                    tint = ObsidianColors.MutedText,
-                                    modifier = Modifier
-                                        .size(16.dp)
-                                        .clip(BrowserPillShape)
-                                        .clickable { onCloseTabById(tab.id) }
-                                )
                             }
+                        ) {
+                            Column(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .height(176.dp)
+                                    .clip(BrowserSurfaceShape)
+                                    .background(ObsidianColors.Background, BrowserSurfaceShape)
+                                    .border(
+                                        width = if (isSelected) 2.dp else 1.dp,
+                                        color = if (isSelected) accentColor else ObsidianColors.HairlineBorder,
+                                        shape = BrowserSurfaceShape
+                                    )
+                                    .clickable { onSelectTabById(tab.id) }
+                            ) {
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .background(if (isSelected) ObsidianColors.SubtleSurface else ObsidianColors.ElevatedCard)
+                                        .padding(horizontal = 8.dp, vertical = 7.dp),
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    when {
+                                        tab.isIncognito -> Icon(
+                                            imageVector = Icons.Default.VisibilityOff,
+                                            contentDescription = null,
+                                            tint = incognitoAccent,
+                                            modifier = Modifier.size(14.dp)
+                                        )
+                                        tab.url == HOME_URL -> Icon(
+                                            imageVector = Icons.Default.Home,
+                                            contentDescription = null,
+                                            tint = if (isSelected) ObsidianColors.ElectricMint else ObsidianColors.MutedText,
+                                            modifier = Modifier.size(14.dp)
+                                        )
+                                        else -> WebsiteFavicon(
+                                            url = tab.url,
+                                            fallbackTint = if (isSelected) ObsidianColors.ElectricMint else ObsidianColors.MutedText,
+                                            size = 14.dp
+                                        )
+                                    }
+                                    Spacer(modifier = Modifier.width(6.dp))
+                                    Text(
+                                        text = headerTitle,
+                                        style = NeoPopTypography.MetricSmall.copy(
+                                            color = if (isSelected) ObsidianColors.PureWhite else ObsidianColors.OffWhite
+                                        ),
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                        modifier = Modifier.weight(1f)
+                                    )
+                                }
                             HorizontalDivider(color = ObsidianColors.HairlineBorder, thickness = 1.dp)
                             Box(
                                 modifier = Modifier.fillMaxSize()
@@ -4177,6 +4581,7 @@ private fun AndroidTabSwitcherOverlay(
                                     )
                                 }
                             }
+                        }
                         }
                     }
                 }
@@ -4889,66 +5294,21 @@ private fun BrowserHistoryOverlay(
 @OptIn(ExperimentalLayoutApi::class, ExperimentalFoundationApi::class)
 @Composable
 private fun VelocityHomeLanding(
-    query: String,
     isIncognito: Boolean,
-    onQueryChange: (String) -> Unit,
-    onSubmit: () -> Unit,
     shortcuts: List<BrowserShortcut>,
-    historyEntries: List<BrowserHistoryEntry>,
-    tabCount: Int,
     onShortcutClick: (String) -> Unit,
-    onNavigateSuggestion: (String) -> Unit,
     onDeleteShortcut: (String) -> Unit,
     onAddShortcutClick: () -> Unit,
-    onTabSwitcherClick: () -> Unit,
-    onHistoryClick: () -> Unit,
     onExitBrowser: (() -> Unit)? = null
 ) {
     val density = LocalDensity.current
-    val focusManager = LocalFocusManager.current
     val haptic = LocalHapticFeedback.current
     val imeVisible = WindowInsets.ime.getBottom(density) > 0
-    var searchFocused by remember { mutableStateOf(false) }
     var isEditingShortcuts by remember { mutableStateOf(false) }
-    var liveSuggestions by remember { mutableStateOf<List<String>>(emptyList()) }
     val incognitoAccent = Color(0xFFC084FC)
 
-    LaunchedEffect(query, searchFocused, isIncognito) {
-        val trimmed = query.trim()
-        if (isIncognito || !searchFocused || trimmed.length < 2) {
-            liveSuggestions = emptyList()
-            return@LaunchedEffect
-        }
-        delay(200)
-        liveSuggestions = fetchGoogleSuggestions(trimmed)
-    }
-
-    val localMatches = remember(query, shortcuts, historyEntries, searchFocused) {
-        val trimmed = query.trim()
-        if (!searchFocused || trimmed.length < 2) {
-            emptyList()
-        } else {
-            val seen = LinkedHashSet<String>()
-            val out = mutableListOf<AutocompleteItem>()
-            for (s in shortcuts) {
-                if (out.size >= 2) break
-                if ((s.title.contains(trimmed, ignoreCase = true) || s.url.contains(trimmed, ignoreCase = true)) && seen.add(s.url)) {
-                    out.add(AutocompleteItem(title = s.title, url = s.url, isHistory = true))
-                }
-            }
-            for (h in historyEntries) {
-                if (out.size >= 2) break
-                if ((h.title.contains(trimmed, ignoreCase = true) || h.url.contains(trimmed, ignoreCase = true)) && seen.add(h.url)) {
-                    out.add(AutocompleteItem(title = h.title, url = h.url, isHistory = true))
-                }
-            }
-            out
-        }
-    }
-
-    val shiftedUp = imeVisible || searchFocused
     val topSpacer by animateDpAsState(
-        targetValue = if (shiftedUp) 48.dp else 140.dp,
+        targetValue = if (imeVisible) 48.dp else 110.dp,
         label = "landing_ime_shift"
     )
 
@@ -4993,131 +5353,7 @@ private fun VelocityHomeLanding(
                 }
             }
 
-            Spacer(modifier = Modifier.height(24.dp))
-
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .clip(BrowserFieldShape)
-                    .background(ObsidianColors.ElevatedCard, BrowserFieldShape)
-                    .border(
-                        1.dp,
-                        if (isIncognito) incognitoAccent.copy(alpha = 0.7f) else ObsidianColors.StrongBorder,
-                        BrowserFieldShape
-                    )
-                    .padding(horizontal = 14.dp, vertical = 12.dp),
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                Icon(
-                    imageVector = Icons.Default.Search,
-                    contentDescription = "Search",
-                    tint = if (isIncognito) incognitoAccent else ObsidianColors.ElectricMint,
-                    modifier = Modifier.size(18.dp)
-                )
-                Spacer(modifier = Modifier.width(10.dp))
-                Box(modifier = Modifier.weight(1f)) {
-                    if (query.isEmpty()) {
-                        Text(
-                            text = if (isIncognito) "Search privately or enter URL" else "Search or enter URL",
-                            style = NeoPopTypography.BodyMedium.copy(
-                                color = ObsidianColors.SubtleText
-                            )
-                        )
-                    }
-                    BasicTextField(
-                        value = query,
-                        onValueChange = onQueryChange,
-                        singleLine = true,
-                        textStyle = NeoPopTypography.BodyMedium.copy(
-                            color = ObsidianColors.PureWhite
-                        ),
-                        cursorBrush = SolidColor(ObsidianColors.ElectricMint),
-                        keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
-                        keyboardActions = KeyboardActions(onSearch = { onSubmit() }),
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .onFocusChanged { searchFocused = it.isFocused }
-                    )
-                }
-            }
-
-            if (searchFocused && query.trim().length >= 2 && (localMatches.isNotEmpty() || liveSuggestions.isNotEmpty())) {
-                Column(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .clip(BrowserFieldShape)
-                        .background(ObsidianColors.ElevatedCard, BrowserFieldShape)
-                        .border(1.dp, ObsidianColors.HairlineBorder, BrowserFieldShape)
-                ) {
-                    localMatches.forEach { item ->
-                        Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .clickable {
-                                    focusManager.clearFocus()
-                                    onShortcutClick(item.url)
-                                }
-                                .padding(horizontal = 12.dp, vertical = 9.dp),
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            Icon(
-                                imageVector = Icons.Default.History,
-                                contentDescription = null,
-                                tint = ObsidianColors.ElectricMint,
-                                modifier = Modifier.size(15.dp)
-                            )
-                            Spacer(modifier = Modifier.width(10.dp))
-                            Column(modifier = Modifier.weight(1f)) {
-                                Text(
-                                    text = item.title,
-                                    style = NeoPopTypography.BodyMedium.copy(color = ObsidianColors.PureWhite),
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis
-                                )
-                                Text(
-                                    text = item.url,
-                                    style = NeoPopTypography.MetricSmall.copy(color = ObsidianColors.MutedText),
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis
-                                )
-                            }
-                        }
-                        HorizontalDivider(color = ObsidianColors.HairlineBorder, thickness = 1.dp)
-                    }
-                    val remaining = (6 - localMatches.size).coerceAtLeast(0)
-                    liveSuggestions.take(remaining).forEachIndexed { idx, suggestion ->
-                        Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .clickable {
-                                    focusManager.clearFocus()
-                                    onNavigateSuggestion(suggestion)
-                                }
-                                .padding(horizontal = 12.dp, vertical = 9.dp),
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            Icon(
-                                imageVector = Icons.Default.Search,
-                                contentDescription = null,
-                                tint = ObsidianColors.MutedText,
-                                modifier = Modifier.size(15.dp)
-                            )
-                            Spacer(modifier = Modifier.width(10.dp))
-                            Text(
-                                text = suggestion,
-                                style = NeoPopTypography.BodyMedium.copy(color = ObsidianColors.OffWhite),
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis
-                            )
-                        }
-                        if (idx < remaining - 1 && idx < liveSuggestions.lastIndex) {
-                            HorizontalDivider(color = ObsidianColors.HairlineBorder, thickness = 1.dp)
-                        }
-                    }
-                }
-            }
-
-            Spacer(modifier = Modifier.height(20.dp))
+            Spacer(modifier = Modifier.height(28.dp))
 
             FlowRow(
                 horizontalArrangement = Arrangement.spacedBy(12.dp, Alignment.CenterHorizontally),
@@ -5269,30 +5505,6 @@ private fun VelocityHomeLanding(
                     style = NeoPopTypography.LabelUppercase.copy(
                         color = ObsidianColors.OffWhite
                     )
-                )
-            }
-        }
-
-        Row(
-            modifier = Modifier
-                .align(Alignment.TopEnd)
-                .zIndex(2f)
-                .padding(12.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(4.dp)
-        ) {
-            TabCountButton(
-                count = tabCount,
-                onClick = onTabSwitcherClick
-            )
-            IconButton(
-                onClick = onHistoryClick,
-                modifier = Modifier.size(36.dp)
-            ) {
-                Icon(
-                    imageVector = Icons.Default.History,
-                    contentDescription = "History",
-                    tint = ObsidianColors.OffWhite
                 )
             }
         }
@@ -5549,9 +5761,18 @@ private fun createTabWebView(
     onWatchMedia: (watchUrl: String, title: String?) -> Unit = { _, _ -> },
     onCaptureDownload: (BrowserDownloadCapture) -> Unit,
     onShowCustomVideoView: (View, WebChromeClient.CustomViewCallback) -> Unit = { _, _ -> },
-    onHideCustomVideoView: () -> Unit = {}
+    onHideCustomVideoView: () -> Unit = {},
+    onRenderProcessCrashed: (WebView) -> Unit = {},
+    onCredentialsSubmitted: (pageUrl: String, username: String, password: String) -> Unit = { _, _, _ -> },
+    onCredentialsDraft: (pageUrl: String, username: String, password: String) -> Unit = { _, _, _ -> },
+    onUsernameDraft: (pageUrl: String, username: String) -> Unit = { _, _ -> },
+    onLoginFormDetected: (pageUrl: String) -> Unit = {}
 ): BackgroundMediaWebView {
     val uBlockEngine = uBlockRepo.engine
+    val isDebuggable = (context.applicationInfo.flags and ApplicationInfo.FLAG_DEBUGGABLE) != 0
+    if (isDebuggable) {
+        runCatching { WebView.setWebContentsDebuggingEnabled(true) }
+    }
     return BackgroundMediaWebView(context).apply {
         layoutParams = ViewGroup.LayoutParams(
             ViewGroup.LayoutParams.MATCH_PARENT,
@@ -5615,6 +5836,40 @@ private fun createTabWebView(
             },
             "VelocityUBlockBridge"
         )
+        addJavascriptInterface(
+            VelocityPasswordJsBridge(
+                isDebuggable = isDebuggable,
+                handleCredentialsSubmitted = { pageUrl, username, password ->
+                    mainHandler.post {
+                        if (!isIncognito()) {
+                            onCredentialsSubmitted(pageUrl, username, password)
+                        }
+                    }
+                },
+                handleCredentialsDraft = { pageUrl, username, password ->
+                    mainHandler.post {
+                        if (!isIncognito()) {
+                            onCredentialsDraft(pageUrl, username, password)
+                        }
+                    }
+                },
+                handleUsernameDraft = { pageUrl, username ->
+                    mainHandler.post {
+                        if (!isIncognito()) {
+                            onUsernameDraft(pageUrl, username)
+                        }
+                    }
+                },
+                handleLoginFormDetected = { pageUrl, _, _ ->
+                    mainHandler.post {
+                        if (!isIncognito()) {
+                            onLoginFormDetected(pageUrl)
+                        }
+                    }
+                }
+            ),
+            "VelocityPasswordBridge"
+        )
         if (WebViewFeature.isFeatureSupported(WebViewFeature.DOCUMENT_START_SCRIPT)) {
             runCatching {
                 WebViewCompat.addDocumentStartJavaScript(
@@ -5622,6 +5877,15 @@ private fun createTabWebView(
                     UBlockScriptletRuntime.DOCUMENT_START_JS,
                     setOf("*")
                 )
+            }
+            if (!incognitoActive) {
+                runCatching {
+                    WebViewCompat.addDocumentStartJavaScript(
+                        this,
+                        PASSWORD_BRIDGE_JS,
+                        setOf("*")
+                    )
+                }
             }
         }
 
@@ -5642,6 +5906,10 @@ private fun createTabWebView(
                     val appCtx = view?.context ?: context
                     BrowserFaviconCache.saveWebViewBitmap(appCtx, pageUrl, icon)
                 }
+            }
+
+            override fun getDefaultVideoPoster(): Bitmap {
+                return Bitmap.createBitmap(1, 1, Bitmap.Config.ARGB_8888)
             }
 
             override fun onShowCustomView(view: View?, callback: CustomViewCallback?) {
@@ -5671,6 +5939,18 @@ private fun createTabWebView(
         }
 
         webViewClient = object : WebViewClient() {
+            private var lastInjectedUrl: String? = null
+
+            override fun onRenderProcessGone(
+                view: WebView?,
+                detail: RenderProcessGoneDetail?
+            ): Boolean {
+                if (view != null) {
+                    onRenderProcessCrashed(view)
+                }
+                return true
+            }
+
             override fun shouldOverrideUrlLoading(
                 view: WebView?,
                 request: WebResourceRequest?
@@ -5680,11 +5960,6 @@ private fun createTabWebView(
                     return false
                 }
                 val adultOn = isAdultBlockEnabled()
-                if (adultOn) {
-                    uBlockRepo.ensureAdultLoadedBlocking()
-                } else {
-                    uBlockRepo.ensureInitializedBlocking()
-                }
                 if (request.isForMainFrame && adultOn && uBlockEngine.isAdultUrl(targetUrl)) {
                     if ((view as? BackgroundMediaWebView)?.blockedAdultTargetUrl != targetUrl) {
                         showAdultBlockedPage(view, targetUrl)
@@ -5727,7 +6002,6 @@ private fun createTabWebView(
                         return
                     }
                     if (isAdultBlockEnabled()) {
-                        uBlockRepo.ensureAdultLoadedBlocking()
                         if (uBlockEngine.isAdultUrl(url)) {
                             if ((view as? BackgroundMediaWebView)?.blockedAdultTargetUrl != url) {
                                 showAdultBlockedPage(view, url)
@@ -5738,6 +6012,7 @@ private fun createTabWebView(
                         }
                     }
                     (view as? BackgroundMediaWebView)?.blockedAdultTargetUrl = null
+                    lastInjectedUrl = url
                     onPageStarted(url)
                 }
                 val desktop = isDesktopMode()
@@ -5749,6 +6024,9 @@ private fun createTabWebView(
                 }
                 if (isAdBlockEnabled() || isAdultBlockEnabled()) {
                     injectUBlockCosmeticAndScripts(view, url, uBlockRepo)
+                }
+                if (!isIncognito() && !url.isNullOrBlank() && url != HOME_URL && url != "about:blank") {
+                    view?.evaluateJavascript(PASSWORD_BRIDGE_JS, null)
                 }
             }
 
@@ -5765,6 +6043,8 @@ private fun createTabWebView(
                     return
                 }
                 onHistoryUpdated(view, url)
+                if (url != null && url == lastInjectedUrl) return
+                lastInjectedUrl = url
                 val desktop = isDesktopMode()
                 view?.evaluateJavascript(buildChromeUaShimJs(desktop), null)
                 view?.evaluateJavascript(buildViewportMetaJs(desktop), null)
@@ -5774,6 +6054,9 @@ private fun createTabWebView(
                 }
                 if (isAdBlockEnabled() || isAdultBlockEnabled()) {
                     injectUBlockCosmeticAndScripts(view, url, uBlockRepo)
+                }
+                if (!isIncognito() && !url.isNullOrBlank() && url != HOME_URL && url != "about:blank") {
+                    view?.evaluateJavascript(PASSWORD_BRIDGE_JS, null)
                 }
             }
 
@@ -5869,7 +6152,9 @@ private fun createTabWebView(
                             hasRange && !isLikelyStaticAsset -> "video/mp4"
                             else -> null
                         }
-                        if (!isLikelyStaticAsset || mimeHint != null) {
+                        if (mimeHint != null ||
+                            (!isLikelyStaticAsset && MediaSniffer.classifyCandidate(reqUrl, null, pageUrl, false, null) != null)
+                        ) {
                             onMediaCandidate(reqUrl, mimeHint, null, reqReferer)
                         }
                     }
@@ -5909,6 +6194,7 @@ private fun destroyTabWebView(wv: BackgroundMediaWebView, isIncognito: Boolean) 
     runCatching { wv.onPause() }
     runCatching { wv.removeJavascriptInterface("VelocityMediaBridge") }
     runCatching { wv.removeJavascriptInterface("VelocityMediaSnifferBridge") }
+    runCatching { wv.removeJavascriptInterface("VelocityPasswordBridge") }
     (wv.parent as? ViewGroup)?.removeView(wv)
     if (isIncognito) {
         runCatching { wv.clearHistory() }

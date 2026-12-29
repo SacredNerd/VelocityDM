@@ -4,10 +4,19 @@ import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
+import org.junit.Rule
 import org.junit.Test
+import org.junit.rules.TemporaryFolder
+import java.io.File
 import java.util.Calendar
+import javax.crypto.Cipher
+import javax.crypto.spec.GCMParameterSpec
+import javax.crypto.spec.SecretKeySpec
 
 class BrowserStoresAndHelpersTest {
+
+    @get:Rule
+    val tempFolder = TemporaryFolder()
 
     @Test
     fun `bookmark url normalization rejects blank internal and script schemes`() {
@@ -238,5 +247,114 @@ class BrowserStoresAndHelpersTest {
         assertEquals("t1", decoded?.tabs?.get(0)?.id)
         assertEquals(1, decoded?.activeIndex)
         assertNull(BrowserTabsStore.decodeSession("not-json"))
+    }
+
+    @Test
+    fun `password store encrypts vault on disk and supports origin normalization upsert search and never save`() {
+        assertNull(BrowserPasswordStore.normalizeOrigin("about:blank"))
+        assertNull(BrowserPasswordStore.normalizeOrigin("velocity://home"))
+        assertNull(BrowserPasswordStore.normalizeOrigin("javascript:alert(1)"))
+        assertEquals(
+            "https://accounts.google.com",
+            BrowserPasswordStore.normalizeOrigin("https://accounts.google.com/v3/signin?hl=en#step1")
+        )
+        assertEquals(
+            "http://localhost:8080",
+            BrowserPasswordStore.normalizeOrigin("http://localhost:8080/login")
+        )
+        assertTrue(BrowserPasswordStore.hostsMatch("github.com", "gist.github.com"))
+        assertFalse(BrowserPasswordStore.hostsMatch("github.com", "notgithub.com"))
+
+        val aesCipher = object : VaultCipher {
+            private val key = SecretKeySpec(ByteArray(32) { (it + 1).toByte() }, "AES")
+            override fun encrypt(plain: ByteArray): ByteArray {
+                val c = Cipher.getInstance("AES/GCM/NoPadding")
+                c.init(Cipher.ENCRYPT_MODE, key)
+                val iv = c.iv
+                val enc = c.doFinal(plain)
+                return byteArrayOf(iv.size.toByte()) + iv + enc
+            }
+
+            override fun decrypt(blob: ByteArray): ByteArray {
+                val ivLen = blob[0].toInt() and 0xFF
+                val iv = blob.copyOfRange(1, 1 + ivLen)
+                val enc = blob.copyOfRange(1 + ivLen, blob.size)
+                val c = Cipher.getInstance("AES/GCM/NoPadding")
+                c.init(Cipher.DECRYPT_MODE, key, GCMParameterSpec(128, iv))
+                return c.doFinal(enc)
+            }
+        }
+
+        val vaultFile = File(tempFolder.root, "test_vault.enc")
+        var clock = 1000L
+        var seq = 1
+        val store = BrowserPasswordStore(
+            vaultFile = vaultFile,
+            cipher = aesCipher,
+            nowProvider = { clock++ },
+            idProvider = { "pw-${seq++}" }
+        )
+
+        val saved = store.upsert("https://www.github.com/login", "octocat@example.com", "s3cr3tPass!")
+        assertEquals("github.com", saved?.host)
+        assertEquals("https://www.github.com", saved?.origin)
+        assertTrue(vaultFile.exists())
+        // Ciphertext on disk must not leak raw password or username
+        val rawText = vaultFile.readBytes().toString(Charsets.ISO_8859_1)
+        assertFalse(rawText.contains("s3cr3tPass!"))
+        assertFalse(rawText.contains("octocat@example.com"))
+
+        // Re-opening store decrypts the vault cleanly
+        val reopened = BrowserPasswordStore(
+            vaultFile = vaultFile,
+            cipher = aesCipher,
+            nowProvider = { clock++ },
+            idProvider = { "pw-${seq++}" }
+        )
+        assertEquals(1, reopened.findForUrl("https://gist.github.com/auth").size)
+        assertTrue(reopened.hasExactCredential("https://github.com", "OCTOCAT@example.com", "s3cr3tPass!"))
+
+        // Upsert with matching host + username updates password in place
+        val updated = reopened.upsert("https://github.com/session", "octocat@example.com", "newPass#2")
+        assertEquals(saved?.id, updated?.id)
+        assertEquals(1, reopened.getAll().size)
+        assertEquals("newPass#2", reopened.getAll().first().password)
+
+        // Never-save host tracking
+        reopened.markNeverSave("https://bank.example.org/signin")
+        assertTrue(reopened.isNeverSave("https://www.bank.example.org/home"))
+        assertEquals(1, reopened.search("octocat").size)
+
+        // Delete & clear all
+        reopened.delete(saved!!.id)
+        assertTrue(reopened.getAll().isEmpty())
+        reopened.clearAll()
+        assertFalse(vaultFile.exists())
+    }
+
+    @Test
+    fun `password js bridge dispatches callbacks without self-recursion`() {
+        val events = mutableListOf<String>()
+        val bridge = VelocityPasswordJsBridge(
+            isDebuggable = false,
+            handleCredentialsSubmitted = { u, user, pass -> events.add("sub:$u|$user|$pass") },
+            handleCredentialsDraft = { u, user, pass -> events.add("draft:$u|$user|$pass") },
+            handleUsernameDraft = { u, user -> events.add("user:$u|$user") },
+            handleLoginFormDetected = { u, hu, hp -> events.add("det:$u|$hu|$hp") }
+        )
+        bridge.onLoginFormDetected("https://graylogix.in/my-account", true, true)
+        bridge.onUsernameDraft("https://graylogix.in/my-account", "alice@test.in")
+        bridge.onCredentialsDraft("https://graylogix.in/my-account", "alice@test.in", "secret")
+        bridge.onCredentialsSubmitted("https://graylogix.in/my-account", "alice@test.in", "secret")
+
+        assertEquals(
+            listOf(
+                "det:https://graylogix.in/my-account|true|true",
+                "user:https://graylogix.in/my-account|alice@test.in",
+                "draft:https://graylogix.in/my-account|alice@test.in|secret",
+                "sub:https://graylogix.in/my-account|alice@test.in|secret"
+            ),
+            events
+        )
     }
 }

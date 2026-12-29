@@ -100,7 +100,7 @@ class StorageExporter @Inject constructor(
                         ?: error("Unable to create SAF file: $safeName")
                     try {
                         context.contentResolver.openOutputStream(target.uri)?.use { out ->
-                            FileInputStream(file).use { input -> input.copyTo(out, bufferSize = 64 * 1024) }
+                            FileInputStream(file).use { input -> input.copyTo(out, bufferSize = 512 * 1024) }
                         } ?: error("Failed to open output stream for ${target.uri}")
                     } catch (e: Exception) {
                         runCatching { target.delete() }
@@ -255,7 +255,7 @@ class StorageExporter @Inject constructor(
         try {
             context.contentResolver.openOutputStream(target.uri)?.use { out ->
                 FileInputStream(stagingFile).use { input ->
-                    input.copyTo(out, bufferSize = 64 * 1024)
+                    input.copyTo(out, bufferSize = 512 * 1024)
                 }
             } ?: error("Failed to open output stream for ${target.uri}")
         } catch (e: Exception) {
@@ -300,7 +300,7 @@ class StorageExporter @Inject constructor(
             try {
                 resolver.openOutputStream(uri)?.use { out ->
                     FileInputStream(stagingFile).use { input ->
-                        input.copyTo(out, bufferSize = 64 * 1024)
+                        input.copyTo(out, bufferSize = 512 * 1024)
                     }
                 } ?: error("Failed to write to MediaStore URI $uri")
 
@@ -892,11 +892,24 @@ class StorageExporter @Inject constructor(
                     if (target.isDirectory) target.deleteRecursively() else target.delete()
                 } ?: false
             } else {
-                val doc = DocumentFile.fromSingleUri(context, uri)
-                if (doc != null && doc.delete()) {
+                val safDeleted = runCatching {
+                    val target = if (!DocumentsContract.isDocumentUri(context, uri) && uri.toString().contains("/tree/")) {
+                        DocumentsContract.buildDocumentUriUsingTree(uri, DocumentsContract.getTreeDocumentId(uri))
+                    } else {
+                        uri
+                    }
+                    DocumentsContract.isDocumentUri(context, target) &&
+                        DocumentsContract.deleteDocument(context.contentResolver, target)
+                }.getOrDefault(false)
+                if (safDeleted) {
                     true
                 } else {
-                    context.contentResolver.delete(uri, null, null) > 0
+                    val doc = DocumentFile.fromSingleUri(context, uri)
+                    if (doc != null && doc.delete()) {
+                        true
+                    } else {
+                        context.contentResolver.delete(uri, null, null) > 0
+                    }
                 }
             }
         }.getOrDefault(false).also { deleted ->
@@ -1043,7 +1056,6 @@ class StorageExporter @Inject constructor(
             "htm" to "text/html",
             "css" to "text/css",
             "js" to "application/javascript",
-            "ts" to "text/plain",
             "kt" to "text/plain",
             "java" to "text/plain",
             "py" to "text/plain",
