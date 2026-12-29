@@ -29,17 +29,23 @@ import androidx.compose.material.icons.filled.Description
 import androidx.compose.material.icons.filled.Downloading
 import androidx.compose.material.icons.filled.Folder
 import androidx.compose.material.icons.filled.FolderOpen
+import androidx.compose.material.icons.filled.FolderSpecial
 import androidx.compose.material.icons.filled.FolderZip
 import androidx.compose.material.icons.filled.FontDownload
 import androidx.compose.material.icons.filled.Html
 import androidx.compose.material.icons.filled.Image
+import androidx.compose.material.icons.filled.LibraryMusic
+import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.MoreVert
 import androidx.compose.material.icons.filled.Movie
 import androidx.compose.material.icons.filled.MusicNote
+import androidx.compose.material.icons.filled.PhotoLibrary
 import androidx.compose.material.icons.filled.PictureAsPdf
 import androidx.compose.material.icons.filled.Security
+import androidx.compose.material.icons.filled.SnippetFolder
 import androidx.compose.material.icons.filled.TableChart
 import androidx.compose.material.icons.filled.Terminal
+import androidx.compose.material.icons.filled.VideoLibrary
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -75,10 +81,15 @@ import com.velocitydm.feature.filemanager.data.FileTypeClassifier
 import com.velocitydm.feature.filemanager.model.FileCategory
 import com.velocitydm.feature.filemanager.model.FileNodeLocation
 import com.velocitydm.feature.filemanager.model.TreeNode
+import com.velocitydm.feature.filemanager.model.TreeRootKind
 import com.velocitydm.feature.filemanager.viewer.ApkIconCache
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
+
+private val NODE_DATE_FORMAT = object : ThreadLocal<SimpleDateFormat>() {
+    override fun initialValue(): SimpleDateFormat = SimpleDateFormat("dd MMM yy HH:mm", Locale.US)
+}
 
 data class NodeVisual(
     val icon: ImageVector,
@@ -114,11 +125,31 @@ fun getCachedApkIconBitmap(file: java.io.File): Bitmap? = ApkIconCache.getCached
 suspend fun loadApkIconBitmap(context: android.content.Context, file: java.io.File): Bitmap? =
     ApkIconCache.loadIcon(context, file)
 
+fun resolveVelocityFolderVisual(folderName: String): NodeVisual {
+    return when (folderName.trim().lowercase(Locale.US)) {
+        "movies", "movie", "videos", "video", "films" -> NodeVisual(Icons.Default.VideoLibrary, ObsidianColors.CellularCyan)
+        "music", "audio", "songs", "mp3" -> NodeVisual(Icons.Default.LibraryMusic, ObsidianColors.ElectricMint)
+        "docs", "documents", "doc", "pdfs", "pdf", "books", "ebooks" -> NodeVisual(Icons.Default.SnippetFolder, ObsidianColors.OffWhite)
+        "images", "image", "pictures", "photos", "dcim" -> NodeVisual(Icons.Default.PhotoLibrary, ObsidianColors.CellularCyan)
+        "apps", "app", "apks", "apk" -> NodeVisual(Icons.Default.Android, ObsidianColors.ElectricMint)
+        "archives", "archive", "zip", "zips", "compressed" -> NodeVisual(Icons.Default.FolderZip, ObsidianColors.NeoGold)
+        "torrents", "torrent" -> NodeVisual(VelocityIcons.Torrent, ObsidianColors.NeoGold)
+        "misc", "other", "others" -> NodeVisual(Icons.Default.FolderSpecial, ObsidianColors.NeoGold)
+        else -> NodeVisual(Icons.Default.Folder, ObsidianColors.NeoGold)
+    }
+}
+
 fun resolveNodeVisual(node: TreeNode): NodeVisual {
     return when (node.location) {
         is FileNodeLocation.PermissionGate -> NodeVisual(Icons.Default.Security, ObsidianColors.NeoGold)
         is FileNodeLocation.EmptyNotice -> NodeVisual(Icons.Default.FolderOpen, ObsidianColors.MutedText)
-        else -> resolveFileCategoryVisual(node.category, node.isExpanded)
+        else -> {
+            if (node.isDirectory && node.rootKind == TreeRootKind.VELOCITY_DOWNLOADS) {
+                resolveVelocityFolderVisual(node.name)
+            } else {
+                resolveFileCategoryVisual(node.category, node.isExpanded)
+            }
+        }
     }
 }
 
@@ -135,7 +166,7 @@ fun TreeNodeRow(
     modifier: Modifier = Modifier
 ) {
     val haptic = LocalHapticFeedback.current
-    val visual = remember(node.id, node.category, node.isExpanded) {
+    val visual = remember(node.id, node.category, node.isExpanded, node.rootKind, node.name) {
         resolveNodeVisual(node)
     }
     val chevronRotation by animateFloatAsState(
@@ -386,6 +417,24 @@ fun TreeNodeRow(
                     modifier = Modifier.size(18.dp)
                 )
             }
+            if (node.requiresPermission) {
+                Box(
+                    modifier = Modifier
+                        .align(Alignment.BottomEnd)
+                        .size(14.dp)
+                        .clip(RoundedCornerShape(4.dp))
+                        .background(ObsidianColors.Background)
+                        .border(0.8.dp, ObsidianColors.NeoGold.copy(alpha = 0.7f), RoundedCornerShape(4.dp)),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Icon(
+                        imageVector = Icons.Default.Lock,
+                        contentDescription = "Permission required",
+                        tint = ObsidianColors.NeoGold,
+                        modifier = Modifier.size(9.dp)
+                    )
+                }
+            }
         }
 
         Spacer(modifier = Modifier.width(10.dp))
@@ -468,8 +517,9 @@ private fun buildNodeMetadataLine(node: TreeNode): String {
         }
     }
     if (node.lastModifiedMillis > 0L) {
-        val fmt = SimpleDateFormat("dd MMM yy HH:mm", Locale.US)
-        parts.add(fmt.format(Date(node.lastModifiedMillis)))
+        NODE_DATE_FORMAT.get()?.let { fmt ->
+            parts.add(fmt.format(Date(node.lastModifiedMillis)))
+        }
     }
     return parts.joinToString(" • ").ifEmpty { if (node.isDirectory) "Folder" else "File" }
 }

@@ -7,10 +7,12 @@ import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Build
 import android.os.Environment
+import android.provider.DocumentsContract
 import android.provider.MediaStore
 import androidx.core.content.ContextCompat
 import androidx.documentfile.provider.DocumentFile
 import com.velocitydm.core.storage.db.DownloadEntity
+import com.velocitydm.core.storage.export.SafDocumentUtils
 import com.velocitydm.core.storage.model.DownloadStatus
 import com.velocitydm.core.storage.prefs.FileSortMode
 import com.velocitydm.core.storage.prefs.VelocitySettings
@@ -60,7 +62,15 @@ class FileTreeRepository @Inject constructor(
 
     fun displayTitleFor(currentPath: String?, settings: VelocitySettings): String {
         if (currentPath == null) {
-            return if (!settings.safTreeUri.isNullOrBlank()) "Velocity Downloads (SAF)" else "Download/Velocity"
+            return when {
+                !settings.safTreeUri.isNullOrBlank() -> "Velocity Downloads (SAF)"
+                SafDocumentUtils.resolveDocumentInTrees(
+                    context = context,
+                    absolutePath = getDefaultVelocityPath(),
+                    preferredTreeUri = settings.safTreeUri
+                ) != null -> "Download/Velocity (SAF)"
+                else -> "Download/Velocity"
+            }
         }
         val internalRoot = getInternalStorageRootPath().trimEnd('/')
         val clean = currentPath.trimEnd('/')
@@ -68,6 +78,34 @@ class FileTreeRepository @Inject constructor(
             internalRoot -> "Internal Storage"
             else -> clean.removePrefix("$internalRoot/").ifEmpty { "Internal Storage" }
         }
+    }
+
+    fun getGrantedSafTrees(settings: VelocitySettings): List<Uri> =
+        SafDocumentUtils.getPersistedWritableTrees(context, settings.safTreeUri)
+
+    fun resolveSafNodeForPath(path: String, settings: VelocitySettings): FileNodeLocation.SafNode? {
+        val (treeUri, docUri) = SafDocumentUtils.resolveDocumentInTrees(
+            context = context,
+            absolutePath = path,
+            preferredTreeUri = settings.safTreeUri
+        ) ?: return null
+        val treeRel = SafDocumentUtils.relativeSubpathForTree(treeUri)
+        val extRoot = getInternalStorageRootPath().trimEnd('/')
+        val cleanPath = path.trimEnd('/')
+        val pathRel = if (cleanPath.startsWith("$extRoot/", ignoreCase = true)) {
+            cleanPath.substring(extRoot.length + 1)
+        } else ""
+        val rel = when {
+            treeRel.isEmpty() -> pathRel
+            pathRel.equals(treeRel, ignoreCase = true) -> ""
+            pathRel.startsWith("$treeRel/", ignoreCase = true) -> pathRel.substring(treeRel.length + 1)
+            else -> ""
+        }
+        return FileNodeLocation.SafNode(
+            treeUri = treeUri.toString(),
+            documentUri = docUri.toString(),
+            relativePath = rel
+        )
     }
 
     suspend fun loadRootEntries(
@@ -79,20 +117,7 @@ class FileTreeRepository @Inject constructor(
             val raw = if (currentDirPath == null) {
                 loadVelocityDownloadsEntries(settings, downloads)
             } else if (!hasAllFilesAccess()) {
-                listOf(
-                    TreeNode(
-                        id = "perm_gate:$currentDirPath",
-                        parentId = null,
-                        name = "Grant All Files Access",
-                        subtitle = "Required on Android 11+ to browse $currentDirPath",
-                        depth = 0,
-                        isDirectory = false,
-                        isExpandable = false,
-                        category = FileCategory.FOLDER,
-                        location = FileNodeLocation.PermissionGate(TreeRootKind.INTERNAL_STORAGE),
-                        rootKind = TreeRootKind.INTERNAL_STORAGE
-                    )
-                )
+                loadScopedInternalStorageEntries(currentDirPath, settings)
             } else {
                 loadLocalDirChildren(
                     parentId = null,
@@ -108,6 +133,58 @@ class FileTreeRepository @Inject constructor(
             }
             sortNodes(filtered, settings.fileSortMode, settings.fileSortAscending)
         }.onFailure { if (it is CancellationException) throw it }
+    }
+
+    private fun loadScopedInternalStorageEntries(
+        currentDirPath: String,
+        settings: VelocitySettings
+    ): List<TreeNode> {
+        val safPair = SafDocumentUtils.resolveDocumentInTrees(
+            context = context,
+            absolutePath = currentDirPath,
+            preferredTreeUri = settings.safTreeUri
+        )
+        if (safPair != null) {
+            val safNode = resolveSafNodeForPath(currentDirPath, settings)
+                ?: FileNodeLocation.SafNode(
+                    treeUri = safPair.first.toString(),
+                    documentUri = safPair.second.toString(),
+                    relativePath = ""
+                )
+            val children = loadSafDirChildren(
+                parentId = null,
+                parentDepth = -1,
+                safNode = safNode,
+                rootKind = TreeRootKind.INTERNAL_STORAGE,
+                settings = settings
+            )
+            return if (children.isEmpty()) {
+                listOf(
+                    TreeNode(
+                        id = "empty:$currentDirPath",
+                        parentId = null,
+                        name = "Folder is empty",
+                        subtitle = currentDirPath,
+                        depth = 0,
+                        isDirectory = false,
+                        isExpandable = false,
+                        category = FileCategory.TEXT,
+                        location = FileNodeLocation.EmptyNotice("Folder is empty"),
+                        rootKind = TreeRootKind.INTERNAL_STORAGE
+                    )
+                )
+            } else {
+                children
+            }
+        }
+
+        return loadLocalDirChildren(
+            parentId = null,
+            parentDepth = -1,
+            dir = File(currentDirPath),
+            rootKind = TreeRootKind.INTERNAL_STORAGE,
+            settings = settings
+        )
     }
 
     suspend fun loadChildren(
@@ -186,10 +263,17 @@ class FileTreeRepository @Inject constructor(
         if (!safUri.isNullOrBlank()) {
             val tree = runCatching { DocumentFile.fromTreeUri(context, Uri.parse(safUri)) }.getOrNull()
             if (tree != null && tree.exists()) {
+                val parsedTree = Uri.parse(safUri)
+                val rootDocId = runCatching { DocumentsContract.getTreeDocumentId(parsedTree) }.getOrNull()
+                val rootDocUri = if (!rootDocId.isNullOrBlank()) {
+                    DocumentsContract.buildDocumentUriUsingTree(parsedTree, rootDocId)
+                } else {
+                    tree.uri
+                }
                 for (child in loadSafDirChildren(
                     parentId = null,
                     parentDepth = -1,
-                    safNode = FileNodeLocation.SafNode(safUri, tree.uri.toString(), ""),
+                    safNode = FileNodeLocation.SafNode(safUri, rootDocUri.toString(), ""),
                     rootKind = TreeRootKind.VELOCITY_DOWNLOADS,
                     settings = settings
                 )) {
@@ -198,8 +282,27 @@ class FileTreeRepository @Inject constructor(
             }
         }
 
-        // 2. Physical Download/Velocity directory if directly readable
+        // 2. Persisted writable SAF grant covering Download/Velocity (even if safTreeUri wasn't overridden in Settings)
         val velocityDir = fileOperationsRepository.getDefaultVelocityDownloadsDir()
+        val velocitySafPair = SafDocumentUtils.resolveDocumentInTrees(
+            context = context,
+            absolutePath = velocityDir.absolutePath,
+            preferredTreeUri = safUri
+        )
+        if (velocitySafPair != null) {
+            val (velTreeUri, velDocUri) = velocitySafPair
+            for (child in loadSafDirChildren(
+                parentId = null,
+                parentDepth = -1,
+                safNode = FileNodeLocation.SafNode(velTreeUri.toString(), velDocUri.toString(), ""),
+                rootKind = TreeRootKind.VELOCITY_DOWNLOADS,
+                settings = settings
+            )) {
+                result.putIfAbsent(child.name.lowercase(), child)
+            }
+        }
+
+        // 3. Physical Download/Velocity directory if directly readable
         if (velocityDir.exists() && velocityDir.isDirectory && velocityDir.canRead()) {
             for (child in loadLocalDirChildren(
                 parentId = null,
@@ -212,7 +315,7 @@ class FileTreeRepository @Inject constructor(
             }
         }
 
-        // 3. MediaStore Downloads in Download/Velocity (works without MANAGE_EXTERNAL_STORAGE)
+        // 4. MediaStore Downloads in Download/Velocity (works without MANAGE_EXTERNAL_STORAGE)
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             for (child in queryMediaStoreVelocityDownloads()) {
                 result.putIfAbsent(child.name.lowercase(), child)
@@ -271,8 +374,9 @@ class FileTreeRepository @Inject constructor(
             )
         }
 
-        if (result.isEmpty()) {
-            return listOf(
+        val entries = result.values.toMutableList()
+        if (entries.isEmpty()) {
+            entries.add(
                 TreeNode(
                     id = "vel/empty",
                     parentId = null,
@@ -287,7 +391,24 @@ class FileTreeRepository @Inject constructor(
                 )
             )
         }
-        return result.values.toList()
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R && !hasAllFilesAccess()) {
+            entries.add(
+                0,
+                TreeNode(
+                    id = "perm_gate:velocity",
+                    parentId = null,
+                    name = "Allow All Files Access",
+                    subtitle = "Tap to view & manage existing files directly under Download/Velocity & Download/",
+                    depth = 0,
+                    isDirectory = false,
+                    isExpandable = false,
+                    category = FileCategory.FOLDER,
+                    location = FileNodeLocation.PermissionGate(TreeRootKind.VELOCITY_DOWNLOADS),
+                    rootKind = TreeRootKind.VELOCITY_DOWNLOADS
+                )
+            )
+        }
+        return entries
     }
 
     private fun isLocatedInsideSubfolder(
@@ -347,90 +468,144 @@ class FileTreeRepository @Inject constructor(
     }
 
     private fun queryMediaStoreVelocityDownloads(): List<TreeNode> {
-        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) return emptyList()
-        val prefixFilter = "Download/Velocity"
-        val nodes = mutableListOf<TreeNode>()
-        val projection = arrayOf(
-            MediaStore.Downloads._ID,
-            MediaStore.Downloads.DISPLAY_NAME,
-            MediaStore.Downloads.SIZE,
-            MediaStore.Downloads.DATE_MODIFIED,
-            MediaStore.Downloads.MIME_TYPE,
-            MediaStore.Downloads.RELATIVE_PATH
+        return queryMediaStoreDirEntries(
+            parentId = null,
+            parentDepth = -1,
+            relativeDirPath = "Download/Velocity",
+            currentDir = fileOperationsRepository.getDefaultVelocityDownloadsDir(),
+            rootKind = TreeRootKind.VELOCITY_DOWNLOADS,
+            idPrefix = "vel/ms/"
         )
-        runCatching {
-            context.contentResolver.query(
-                MediaStore.Downloads.EXTERNAL_CONTENT_URI,
-                projection,
-                "${MediaStore.Downloads.RELATIVE_PATH} LIKE ?",
-                arrayOf("$prefixFilter%"),
-                "${MediaStore.Downloads.DATE_MODIFIED} DESC"
-            )?.use { cursor ->
-                val idCol = cursor.getColumnIndexOrThrow(MediaStore.Downloads._ID)
-                val nameCol = cursor.getColumnIndexOrThrow(MediaStore.Downloads.DISPLAY_NAME)
-                val sizeCol = cursor.getColumnIndexOrThrow(MediaStore.Downloads.SIZE)
-                val modCol = cursor.getColumnIndexOrThrow(MediaStore.Downloads.DATE_MODIFIED)
-                val mimeCol = cursor.getColumnIndexOrThrow(MediaStore.Downloads.MIME_TYPE)
-                val relCol = cursor.getColumnIndexOrThrow(MediaStore.Downloads.RELATIVE_PATH)
+    }
 
-                val subfolderNames = linkedSetOf<String>()
-                while (cursor.moveToNext()) {
-                    val id = cursor.getLong(idCol)
-                    val name = cursor.getString(nameCol) ?: continue
-                    val size = cursor.getLong(sizeCol)
-                    val mod = cursor.getLong(modCol) * 1000L
-                    val mime = cursor.getString(mimeCol) ?: FileTypeClassifier.guessMimeType(name)
-                    val rel = cursor.getString(relCol).orEmpty().trimEnd('/')
-                    if (!rel.equals(prefixFilter, ignoreCase = true) &&
-                        !rel.startsWith("$prefixFilter/", ignoreCase = true)
-                    ) {
-                        continue
-                    }
+    /**
+     * Queries MediaStore collections for files and discovered subdirectories directly inside [relativeDirPath].
+     * Enables showing Scoped-Storage-visible media and downloads inside folders such as Download/.
+     */
+    private fun queryMediaStoreDirEntries(
+        parentId: String?,
+        parentDepth: Int,
+        relativeDirPath: String,
+        currentDir: File,
+        rootKind: TreeRootKind,
+        idPrefix: String,
+        internalRoot: String = getInternalStorageRootPath().trimEnd('/'),
+        grantedTreeDocIds: List<Pair<Uri, String>> = emptyList()
+    ): List<TreeNode> {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) return emptyList()
+        val prefixFilter = relativeDirPath.trim('/')
+        if (prefixFilter.isEmpty()) return emptyList()
+        val nodes = mutableListOf<TreeNode>()
+        val seenNames = HashSet<String>()
+        val subfolderNames = linkedSetOf<String>()
+        val projection = arrayOf(
+            MediaStore.MediaColumns._ID,
+            MediaStore.MediaColumns.DISPLAY_NAME,
+            MediaStore.MediaColumns.SIZE,
+            MediaStore.MediaColumns.DATE_MODIFIED,
+            MediaStore.MediaColumns.MIME_TYPE,
+            MediaStore.MediaColumns.RELATIVE_PATH,
+            MediaStore.MediaColumns.IS_PENDING
+        )
+        val collections = listOf(
+            MediaStore.Video.Media.EXTERNAL_CONTENT_URI to "vid",
+            MediaStore.Audio.Media.EXTERNAL_CONTENT_URI to "aud",
+            MediaStore.Images.Media.EXTERNAL_CONTENT_URI to "img",
+            MediaStore.Downloads.EXTERNAL_CONTENT_URI to "dl",
+            MediaStore.Files.getContentUri("external") to "file"
+        )
+        val selection = "${MediaStore.MediaColumns.RELATIVE_PATH} = ? OR ${MediaStore.MediaColumns.RELATIVE_PATH} LIKE ?"
+        val selectionArgs = arrayOf(prefixFilter, "$prefixFilter/%")
 
-                    if (rel.length > prefixFilter.length) {
-                        val sub = rel.substring(prefixFilter.length + 1).substringBefore('/')
-                        if (sub.isNotBlank() && subfolderNames.add(sub)) {
-                            val dirOnDisk = File(
-                                fileOperationsRepository.getDefaultVelocityDownloadsDir(),
-                                sub
-                            )
-                            if (dirOnDisk.exists() && dirOnDisk.isDirectory) {
-                                nodes.add(localFileToNode(null, -1, dirOnDisk, TreeRootKind.VELOCITY_DOWNLOADS))
-                            }
+        for ((collectionUri, tag) in collections) {
+            runCatching {
+                context.contentResolver.query(
+                    collectionUri,
+                    projection,
+                    selection,
+                    selectionArgs,
+                    "${MediaStore.MediaColumns.DATE_MODIFIED} DESC"
+                )?.use { cursor ->
+                    val idCol = cursor.getColumnIndex(MediaStore.MediaColumns._ID)
+                    val nameCol = cursor.getColumnIndex(MediaStore.MediaColumns.DISPLAY_NAME)
+                    val sizeCol = cursor.getColumnIndex(MediaStore.MediaColumns.SIZE)
+                    val modCol = cursor.getColumnIndex(MediaStore.MediaColumns.DATE_MODIFIED)
+                    val mimeCol = cursor.getColumnIndex(MediaStore.MediaColumns.MIME_TYPE)
+                    val relCol = cursor.getColumnIndex(MediaStore.MediaColumns.RELATIVE_PATH)
+                    val pendingCol = cursor.getColumnIndex(MediaStore.MediaColumns.IS_PENDING)
+                    if (idCol < 0 || nameCol < 0 || relCol < 0) return@use
+
+                    while (cursor.moveToNext()) {
+                        if (pendingCol >= 0 && cursor.getInt(pendingCol) == 1) continue
+                        val id = cursor.getLong(idCol)
+                        val name = cursor.getString(nameCol)?.takeIf { it.isNotBlank() } ?: continue
+                        val size = if (sizeCol >= 0) cursor.getLong(sizeCol) else 0L
+                        val mod = if (modCol >= 0) cursor.getLong(modCol) * 1000L else 0L
+                        val mime = if (mimeCol >= 0) {
+                            cursor.getString(mimeCol) ?: FileTypeClassifier.guessMimeType(name)
+                        } else {
+                            FileTypeClassifier.guessMimeType(name)
                         }
-                        continue
-                    }
+                        val rel = cursor.getString(relCol).orEmpty().trimEnd('/')
+                        if (!rel.equals(prefixFilter, ignoreCase = true) &&
+                            !rel.startsWith("$prefixFilter/", ignoreCase = true)
+                        ) {
+                            continue
+                        }
 
-                    val contentUri = ContentUris.withAppendedId(
-                        MediaStore.Downloads.EXTERNAL_CONTENT_URI,
-                        id
-                    )
-                    if (!contentUriExists(contentUri)) continue
-                    val diskRootFile = File(fileOperationsRepository.getDefaultVelocityDownloadsDir(), name)
-                    if (diskRootFile.exists() && diskRootFile.isDirectory) continue
-                    val isArch = FileTypeClassifier.isExpandableArchive(name)
-                    val cat = FileTypeClassifier.classify(name, isDirectory = false, mimeHint = mime)
-                    val mediaLoc = FileNodeLocation.MediaStoreItem(
-                        contentUri.toString(),
-                        if (rel.isEmpty()) name else "$rel/$name"
-                    )
-                    nodes.add(
-                        TreeNode(
-                            id = "vel/ms/$id",
-                            parentId = null,
-                            name = name,
-                            depth = 0,
-                            isDirectory = false,
-                            isExpandable = isArch,
-                            isHidden = name.startsWith('.'),
-                            sizeBytes = size,
-                            lastModifiedMillis = mod,
-                            mimeType = mime,
-                            category = cat,
-                            location = mediaLoc,
-                            rootKind = TreeRootKind.VELOCITY_DOWNLOADS
+                        if (rel.length > prefixFilter.length) {
+                            val sub = rel.substring(prefixFilter.length + 1).substringBefore('/')
+                            if (sub.isNotBlank() && subfolderNames.add(sub.lowercase())) {
+                                val dirOnDisk = File(currentDir, sub)
+                                if (dirOnDisk.exists() && dirOnDisk.isDirectory && seenNames.add(sub.lowercase())) {
+                                    nodes.add(
+                                        localFileToNode(
+                                            parentId = parentId,
+                                            parentDepth = parentDepth,
+                                            file = dirOnDisk,
+                                            rootKind = rootKind,
+                                            internalRoot = internalRoot,
+                                            parentRel = prefixFilter,
+                                            grantedTreeDocIds = grantedTreeDocIds
+                                        )
+                                    )
+                                }
+                            }
+                            continue
+                        }
+
+                        val diskFile = File(currentDir, name)
+                        if (diskFile.exists() && diskFile.isDirectory) continue
+                        if (tag == "file" && mime.equals(DocumentsContract.Document.MIME_TYPE_DIR, ignoreCase = true)) {
+                            continue
+                        }
+                        if (!seenNames.add(name.lowercase())) continue
+                        val contentUri = ContentUris.withAppendedId(collectionUri, id)
+                        val isArch = FileTypeClassifier.isExpandableArchive(name)
+                        val cat = FileTypeClassifier.classify(name, isDirectory = false, mimeHint = mime)
+                        val mediaLoc = FileNodeLocation.MediaStoreItem(
+                            contentUri.toString(),
+                            if (rel.isEmpty()) name else "$rel/$name"
                         )
-                    )
+                        nodes.add(
+                            TreeNode(
+                                id = "$idPrefix$tag/$id",
+                                parentId = parentId,
+                                name = name,
+                                depth = parentDepth + 1,
+                                isDirectory = false,
+                                isExpandable = isArch,
+                                isHidden = name.startsWith('.'),
+                                sizeBytes = size,
+                                lastModifiedMillis = mod,
+                                mimeType = mime,
+                                category = cat,
+                                location = mediaLoc,
+                                rootKind = rootKind,
+                                requiresPermission = false
+                            )
+                        )
+                    }
                 }
             }
         }
@@ -443,6 +618,25 @@ class FileTreeRepository @Inject constructor(
         }.getOrDefault(false)
     }
 
+    private fun relativePathUnderInternalRoot(internalRoot: String, absolutePath: String): String {
+        val cleanRoot = internalRoot.trimEnd('/')
+        val cleanPath = absolutePath.trimEnd('/')
+        return when {
+            cleanPath.equals(cleanRoot, ignoreCase = true) -> ""
+            cleanPath.startsWith("$cleanRoot/", ignoreCase = true) -> cleanPath.substring(cleanRoot.length + 1)
+            else -> ""
+        }
+    }
+
+    private fun isAndroidRestrictedSubdirRel(rel: String): Boolean {
+        return rel.equals("Android/data", ignoreCase = true) ||
+            rel.equals("Android/obb", ignoreCase = true) ||
+            rel.equals("Android/media", ignoreCase = true) ||
+            rel.startsWith("Android/data/", ignoreCase = true) ||
+            rel.startsWith("Android/obb/", ignoreCase = true) ||
+            rel.startsWith("Android/media/", ignoreCase = true)
+    }
+
     private fun loadLocalDirChildren(
         parentId: String?,
         parentDepth: Int,
@@ -450,62 +644,255 @@ class FileTreeRepository @Inject constructor(
         rootKind: TreeRootKind,
         settings: VelocitySettings
     ): List<TreeNode> {
-        if (!dir.exists() || !dir.isDirectory) return emptyList()
-        val children = dir.listFiles() ?: return emptyList()
-        return children
-            .filterNot { it.name == ".velocity_trash" }
-            .map { file ->
-                localFileToNode(parentId, parentDepth, file, rootKind)
-            }
-            .filter { settings.showHiddenFiles || !it.isHidden }
-    }
+        val internalRoot = getInternalStorageRootPath().trimEnd('/')
+        val isInternalRootKind = rootKind == TreeRootKind.INTERNAL_STORAGE
+        val currentRel = if (isInternalRootKind) {
+            relativePathUnderInternalRoot(internalRoot, dir.absolutePath)
+        } else {
+            ""
+        }
+        val scopedStorage = isInternalRootKind &&
+            Build.VERSION.SDK_INT >= Build.VERSION_CODES.R &&
+            !hasAllFilesAccess()
 
-    private data class FolderStats(
-        val totalBytes: Long,
-        val directDirs: Int,
-        val totalFiles: Int
-    )
+        val grantedTreeDocIds = if (isInternalRootKind) {
+            SafDocumentUtils.getPersistedWritableTreeDocIds(context, settings.safTreeUri)
+        } else {
+            emptyList()
+        }
 
-    private fun computeFolderStats(dir: File): FolderStats {
-        var bytes = 0L
-        var directDirs = 0
-        var filesCount = 0
-        var visited = 0
-        val visitedCanons = HashSet<String>()
-        val maxEntries = 2000
+        val safNode = resolveSafNodeForPath(dir.absolutePath, settings)
+        if (safNode != null) {
+            return loadSafDirChildren(
+                parentId = parentId,
+                parentDepth = parentDepth,
+                safNode = safNode,
+                rootKind = rootKind,
+                settings = settings
+            )
+        }
 
-        fun walk(current: File, depth: Int) {
-            if (visited >= maxEntries || depth > 4) return
-            val canon = runCatching { current.canonicalPath }.getOrNull() ?: return
-            if (!visitedCanons.add(canon)) return
-            val list = current.listFiles() ?: return
-            for (child in list) {
-                visited++
-                if (visited > maxEntries) break
-                if (child.isDirectory) {
-                    if (depth == 0) directDirs++
-                    walk(child, depth + 1)
-                } else {
-                    filesCount++
-                    bytes += child.length().coerceAtLeast(0L)
+        val isVirtualNavigableDir = isInternalRootKind && (
+            currentRel.equals("Android", ignoreCase = true) ||
+                SafDocumentUtils.isRelativePathAncestorOfAnyTree(currentRel, grantedTreeDocIds)
+            )
+        if ((!dir.exists() || !dir.isDirectory) && !isVirtualNavigableDir) {
+            return emptyList()
+        }
+
+        val idPrefix = if (parentId != null) "$parentId/" else ""
+        val nodesByKey = linkedMapOf<String, TreeNode>()
+
+        // 1. Place granted SAF trees at their exact nested parent segment instead of dumping at root.
+        if (isInternalRootKind) {
+            for ((treeUri, treeDocId) in grantedTreeDocIds) {
+                if (!SafDocumentUtils.isPrimaryExternalTreeDocId(treeDocId)) {
+                    if (currentRel.isEmpty()) {
+                        val rootDocUri = DocumentsContract.buildDocumentUriUsingTree(treeUri, treeDocId)
+                        val label = SafDocumentUtils.describeTreeUri(context, treeUri)
+                        val key = label.lowercase()
+                        if (!nodesByKey.containsKey(key)) {
+                            nodesByKey[key] = TreeNode(
+                                id = "${idPrefix}safroot:$treeUri",
+                                parentId = parentId,
+                                name = label,
+                                subtitle = "Granted SAF storage",
+                                depth = parentDepth + 1,
+                                isDirectory = true,
+                                isExpandable = true,
+                                isHidden = label.startsWith('.'),
+                                mimeType = "resource/folder",
+                                category = FileCategory.FOLDER,
+                                location = FileNodeLocation.SafNode(
+                                    treeUri = treeUri.toString(),
+                                    documentUri = rootDocUri.toString(),
+                                    relativePath = ""
+                                ),
+                                rootKind = rootKind,
+                                requiresPermission = false
+                            )
+                        }
+                    }
+                    continue
+                }
+                val treeRel = SafDocumentUtils.relativeSubpathFromDocId(treeDocId)
+                val match = SafDocumentUtils.matchTreeRelUnderParent(currentRel, treeRel) ?: continue
+                val key = match.childName.lowercase()
+                val childFile = File("$internalRoot/${match.childRelPath}")
+                when (match.kind) {
+                    SafDocumentUtils.SafTreeChildMatchKind.DIRECT_GRANTED_TREE -> {
+                        val rootDocUri = DocumentsContract.buildDocumentUriUsingTree(treeUri, treeDocId)
+                        nodesByKey[key] = TreeNode(
+                            id = "${idPrefix}safroot:$treeUri",
+                            parentId = parentId,
+                            name = match.childName,
+                            subtitle = "Granted SAF • $treeRel",
+                            depth = parentDepth + 1,
+                            isDirectory = true,
+                            isExpandable = true,
+                            isHidden = match.childName.startsWith('.'),
+                            sizeBytes = -1L,
+                            lastModifiedMillis = childFile.lastModified(),
+                            mimeType = "resource/folder",
+                            category = FileCategory.FOLDER,
+                            location = FileNodeLocation.SafNode(
+                                treeUri = treeUri.toString(),
+                                documentUri = rootDocUri.toString(),
+                                relativePath = ""
+                            ),
+                            rootKind = rootKind,
+                            requiresPermission = false
+                        )
+                    }
+                    SafDocumentUtils.SafTreeChildMatchKind.DESCENDANT_INTERMEDIATE_DIR -> {
+                        if (!nodesByKey.containsKey(key)) {
+                            nodesByKey[key] = TreeNode(
+                                id = "${idPrefix}local:${childFile.absolutePath}",
+                                parentId = parentId,
+                                name = match.childName,
+                                depth = parentDepth + 1,
+                                isDirectory = true,
+                                isExpandable = true,
+                                isHidden = match.childName.startsWith('.'),
+                                sizeBytes = -1L,
+                                lastModifiedMillis = childFile.lastModified(),
+                                mimeType = "resource/folder",
+                                category = FileCategory.FOLDER,
+                                location = FileNodeLocation.LocalFile(childFile.absolutePath),
+                                rootKind = rootKind,
+                                requiresPermission = false
+                            )
+                        }
+                    }
                 }
             }
         }
-        walk(dir, 0)
-        return FolderStats(totalBytes = bytes, directDirs = directDirs, totalFiles = filesCount)
+
+        // 2. Ensure Android/{media,data,obb} are visible under Android even when Android itself blocks listFiles().
+        if (isInternalRootKind && currentRel.equals("Android", ignoreCase = true)) {
+            for (sub in listOf("media", "data", "obb")) {
+                val key = sub.lowercase()
+                if (nodesByKey.containsKey(key)) continue
+                val subFile = File("$internalRoot/Android/$sub")
+                if (subFile.exists() || scopedStorage) {
+                    nodesByKey[key] = localFileToNode(
+                        parentId = parentId,
+                        parentDepth = parentDepth,
+                        file = subFile,
+                        rootKind = rootKind,
+                        settings = settings,
+                        internalRoot = internalRoot,
+                        parentRel = currentRel,
+                        grantedTreeDocIds = grantedTreeDocIds,
+                        forceDirectory = true
+                    )
+                }
+            }
+        }
+
+        // 3. Direct disk entries (without slow recursive stats or per-file Binder queries).
+        if (dir.exists() && dir.isDirectory && dir.canRead()) {
+            val children = dir.listFiles().orEmpty()
+            for (file in children) {
+                if (file.name == ".velocity_trash") continue
+                val isHidden = file.isHidden || file.name.startsWith('.')
+                if (!settings.showHiddenFiles && isHidden) continue
+                val key = file.name.lowercase()
+                if (nodesByKey.containsKey(key)) continue
+                nodesByKey[key] = localFileToNode(
+                    parentId = parentId,
+                    parentDepth = parentDepth,
+                    file = file,
+                    rootKind = rootKind,
+                    settings = settings,
+                    internalRoot = internalRoot,
+                    parentRel = currentRel,
+                    grantedTreeDocIds = grantedTreeDocIds
+                )
+            }
+        }
+
+        // 4. Merge MediaStore-visible items for Scoped Storage public directories (e.g. Download/).
+        if (scopedStorage &&
+            currentRel.isNotBlank() &&
+            !currentRel.equals("Android", ignoreCase = true) &&
+            !currentRel.startsWith("Android/", ignoreCase = true)
+        ) {
+            val msEntries = queryMediaStoreDirEntries(
+                parentId = parentId,
+                parentDepth = parentDepth,
+                relativeDirPath = currentRel,
+                currentDir = dir,
+                rootKind = rootKind,
+                idPrefix = "${idPrefix}ms/",
+                internalRoot = internalRoot,
+                grantedTreeDocIds = grantedTreeDocIds
+            )
+            for (msNode in msEntries) {
+                if (!settings.showHiddenFiles && msNode.isHidden) continue
+                val key = msNode.name.lowercase()
+                val existing = nodesByKey[key]
+                if (existing == null || (!existing.isDirectory && existing.requiresPermission)) {
+                    nodesByKey[key] = msNode
+                }
+            }
+        }
+
+        return nodesByKey.values.filter { settings.showHiddenFiles || !it.isHidden }
     }
 
     private fun localFileToNode(
         parentId: String?,
         parentDepth: Int,
         file: File,
-        rootKind: TreeRootKind
+        rootKind: TreeRootKind,
+        settings: VelocitySettings? = null,
+        internalRoot: String = getInternalStorageRootPath().trimEnd('/'),
+        parentRel: String? = null,
+        grantedTreeDocIds: List<Pair<Uri, String>>? = null,
+        forceDirectory: Boolean = false
     ): TreeNode {
-        val isDir = file.isDirectory
+        val isDir = forceDirectory || file.isDirectory
         val isArch = !isDir && FileTypeClassifier.isExpandableArchive(file.name)
         val cat = FileTypeClassifier.classify(file.name, isDir)
         val idPrefix = if (parentId != null) "$parentId/" else ""
-        val stats = if (isDir) computeFolderStats(file) else null
+        val allFilesGranted = hasAllFilesAccess()
+        val needsPerm = if (rootKind == TreeRootKind.INTERNAL_STORAGE &&
+            Build.VERSION.SDK_INT >= Build.VERSION_CODES.R
+        ) {
+            val nodeRel = if (parentRel != null) {
+                if (parentRel.isEmpty()) file.name else "$parentRel/${file.name}"
+            } else {
+                relativePathUnderInternalRoot(internalRoot, file.absolutePath)
+            }
+            val treeIds = grantedTreeDocIds
+                ?: SafDocumentUtils.getPersistedWritableTreeDocIds(context, settings?.safTreeUri)
+            val extDocId = if (nodeRel.isNotEmpty()) {
+                "primary:$nodeRel"
+            } else if (file.absolutePath.trimEnd('/').equals(internalRoot, ignoreCase = true)) {
+                "primary:"
+            } else {
+                SafDocumentUtils.externalStorageDocIdForFile(file)
+            }
+            val coveredBySaf = extDocId != null && SafDocumentUtils.isDocIdCoveredByTreeDocIds(extDocId, treeIds)
+            val hasGrantedDescendant = isDir && SafDocumentUtils.isRelativePathAncestorOfAnyTree(nodeRel, treeIds)
+            val isOsRestrictedDataOrObb = isDir && (
+                nodeRel.equals("Android/data", ignoreCase = true) ||
+                    nodeRel.equals("Android/obb", ignoreCase = true) ||
+                    nodeRel.startsWith("Android/data/", ignoreCase = true) ||
+                    nodeRel.startsWith("Android/obb/", ignoreCase = true)
+                )
+            when {
+                coveredBySaf || hasGrantedDescendant -> false
+                isDir && nodeRel.equals("Android", ignoreCase = true) -> false
+                allFilesGranted -> isOsRestrictedDataOrObb && !file.canRead()
+                isDir && isAndroidRestrictedSubdirRel(nodeRel) -> true
+                isDir -> !file.canRead()
+                else -> !file.canRead()
+            }
+        } else {
+            false
+        }
         return TreeNode(
             id = "${idPrefix}local:${file.absolutePath}",
             parentId = parentId,
@@ -514,14 +901,13 @@ class FileTreeRepository @Inject constructor(
             isDirectory = isDir,
             isExpandable = isDir || isArch,
             isHidden = file.isHidden || file.name.startsWith('.'),
-            sizeBytes = stats?.totalBytes ?: file.length(),
+            sizeBytes = if (isDir) -1L else file.length(),
             lastModifiedMillis = file.lastModified(),
-            childFolderCount = stats?.directDirs,
-            childFileCount = stats?.totalFiles,
             mimeType = if (isDir) "resource/folder" else FileTypeClassifier.guessMimeType(file.name),
             category = cat,
             location = FileNodeLocation.LocalFile(file.absolutePath),
-            rootKind = rootKind
+            rootKind = rootKind,
+            requiresPermission = needsPerm
         )
     }
 
@@ -532,37 +918,39 @@ class FileTreeRepository @Inject constructor(
         rootKind: TreeRootKind,
         settings: VelocitySettings
     ): List<TreeNode> {
-        val doc = DocumentFile.fromTreeUri(context, Uri.parse(safNode.documentUri))
-            ?: DocumentFile.fromSingleUri(context, Uri.parse(safNode.documentUri))
-            ?: return emptyList()
-        val list = doc.listFiles()
+        val treeUri = Uri.parse(safNode.treeUri)
+        val parentDocUri = Uri.parse(safNode.documentUri)
+        val children = SafDocumentUtils.queryChildDocuments(context, treeUri, parentDocUri)
         val idPrefix = if (parentId != null) "$parentId/" else ""
-        return list.mapNotNull { child ->
-            val name = child.name ?: return@mapNotNull null
-            val isDir = child.isDirectory
-            val isArch = !isDir && FileTypeClassifier.isExpandableArchive(name)
-            val cat = FileTypeClassifier.classify(name, isDir, child.type)
-            val rel = if (safNode.relativePath.isEmpty()) name else "${safNode.relativePath}/$name"
-            TreeNode(
-                id = "${idPrefix}saf:${child.uri}",
-                parentId = parentId,
-                name = name,
-                depth = parentDepth + 1,
-                isDirectory = isDir,
-                isExpandable = isDir || isArch,
-                isHidden = name.startsWith('.'),
-                sizeBytes = if (isDir) -1L else child.length(),
-                lastModifiedMillis = child.lastModified(),
-                mimeType = child.type ?: FileTypeClassifier.guessMimeType(name),
-                category = cat,
-                location = FileNodeLocation.SafNode(
-                    treeUri = safNode.treeUri,
-                    documentUri = child.uri.toString(),
-                    relativePath = rel
-                ),
-                rootKind = rootKind
-            )
-        }.filter { settings.showHiddenFiles || !it.isHidden }
+        return children
+            .filterNot { it.displayName == ".velocity_trash" }
+            .map { child ->
+                val name = child.displayName
+                val isDir = child.isDirectory
+                val isArch = !isDir && FileTypeClassifier.isExpandableArchive(name)
+                val cat = FileTypeClassifier.classify(name, isDir, child.mimeType)
+                val rel = if (safNode.relativePath.isEmpty()) name else "${safNode.relativePath}/$name"
+                TreeNode(
+                    id = "${idPrefix}saf:${child.documentUri}",
+                    parentId = parentId,
+                    name = name,
+                    depth = parentDepth + 1,
+                    isDirectory = isDir,
+                    isExpandable = isDir || isArch,
+                    isHidden = name.startsWith('.'),
+                    sizeBytes = child.sizeBytes,
+                    lastModifiedMillis = child.lastModifiedMillis,
+                    mimeType = if (isDir) "resource/folder" else (child.mimeType.ifBlank { FileTypeClassifier.guessMimeType(name) }),
+                    category = cat,
+                    location = FileNodeLocation.SafNode(
+                        treeUri = safNode.treeUri,
+                        documentUri = child.documentUri.toString(),
+                        relativePath = rel
+                    ),
+                    rootKind = rootKind
+                )
+            }
+            .filter { settings.showHiddenFiles || !it.isHidden }
     }
 
     private suspend fun loadArchiveChildren(
@@ -667,6 +1055,54 @@ class FileTreeRepository @Inject constructor(
                                     queue.add(child)
                                 }
                             }
+                        }
+                    }
+                }
+            }
+            is FileNodeLocation.SafNode -> {
+                val treeUri = Uri.parse(rootLocation.treeUri)
+                val queue = ArrayDeque<Pair<Uri, String>>()
+                queue.add(Uri.parse(rootLocation.documentUri) to rootLocation.relativePath)
+                var visited = 0
+                while (queue.isNotEmpty() && results.size < maxResults && visited < 4000) {
+                    coroutineContext.ensureActive()
+                    val (curUri, curRel) = queue.removeFirst()
+                    for (child in SafDocumentUtils.queryChildDocuments(context, treeUri, curUri)) {
+                        coroutineContext.ensureActive()
+                        visited++
+                        val name = child.displayName
+                        if (name == ".velocity_trash") continue
+                        if (!showHidden && name.startsWith('.')) continue
+                        val rel = if (curRel.isBlank()) name else "$curRel/$name"
+                        if (name.lowercase().contains(needle)) {
+                            val isDir = child.isDirectory
+                            results.add(
+                                TreeNode(
+                                    id = "search:saf:${child.documentUri}",
+                                    parentId = null,
+                                    name = name,
+                                    subtitle = rel,
+                                    depth = 0,
+                                    isDirectory = isDir,
+                                    isExpandable = false,
+                                    isHidden = name.startsWith('.'),
+                                    sizeBytes = child.sizeBytes,
+                                    lastModifiedMillis = child.lastModifiedMillis,
+                                    mimeType = if (isDir) "resource/folder" else (child.mimeType.ifBlank { FileTypeClassifier.guessMimeType(name) }),
+                                    category = FileTypeClassifier.classify(name, isDir, child.mimeType),
+                                    location = FileNodeLocation.SafNode(
+                                        treeUri = rootLocation.treeUri,
+                                        documentUri = child.documentUri.toString(),
+                                        relativePath = rel
+                                    ),
+                                    rootKind = rootKind,
+                                    isLastSibling = false
+                                )
+                            )
+                            if (results.size >= maxResults) break
+                        }
+                        if (child.isDirectory) {
+                            queue.add(child.documentUri to rel)
                         }
                     }
                 }

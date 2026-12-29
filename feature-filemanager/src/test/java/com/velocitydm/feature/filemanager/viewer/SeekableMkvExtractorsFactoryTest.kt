@@ -325,4 +325,60 @@ class SeekableMkvExtractorsFactoryTest {
             serverThread.join(1000)
         }
     }
+
+    @Test
+    fun `MkvClusterSeekMap skips non-keyframe video clusters and aligns to video keyframe time`() {
+        val mkv = tempFolder.newFile("keyframe_align.mkv")
+        val out = ByteArrayOutputStream()
+
+        // EBML Tracks (0x1654AE6B) defining Track 1 = Video (0x01) and Track 2 = Audio (0x02)
+        // TrackEntry 1: AE 86 D7 81 01 83 81 01
+        // TrackEntry 2: AE 86 D7 81 02 83 81 02
+        out.write(byteArrayOf(
+            0x16, 0x54, 0xAE.toByte(), 0x6B, 0x90.toByte(),
+            0xAE.toByte(), 0x86.toByte(), 0xD7.toByte(), 0x81.toByte(), 0x01, 0x83.toByte(), 0x81.toByte(), 0x01,
+            0xAE.toByte(), 0x86.toByte(), 0xD7.toByte(), 0x81.toByte(), 0x02, 0x83.toByte(), 0x81.toByte(), 0x02
+        ))
+        out.write(ByteArray(4096))
+
+        // Cluster 0 at 0 ms with Video Keyframe (SimpleBlock track=1, rel=0, flags=0x80)
+        val c0Offset = out.size().toLong()
+        out.write(byteArrayOf(
+            0x1F, 0x43, 0xB6.toByte(), 0x75, 0x01, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00,
+            0xE7.toByte(), 0x81.toByte(), 0x00,
+            0xA3.toByte(), 0x85.toByte(), 0x81.toByte(), 0x00, 0x00, 0x80.toByte(), 0x11
+        ))
+        out.write(ByteArray(80_000))
+
+        // Cluster 1 at 8_000 ms: Audio at rel=0, Video Keyframe at rel=1500ms (0x05DC)
+        val c1Offset = out.size().toLong()
+        out.write(byteArrayOf(
+            0x1F, 0x43, 0xB6.toByte(), 0x75, 0x01, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00,
+            0xE7.toByte(), 0x82.toByte(), 0x1F, 0x40, // 8000 ms
+            0xA3.toByte(), 0x85.toByte(), 0x82.toByte(), 0x00, 0x00, 0x80.toByte(), 0x22, // Audio KF at +0ms
+            0xA3.toByte(), 0x85.toByte(), 0x81.toByte(), 0x05, 0xDC.toByte(), 0x80.toByte(), 0x33 // Video KF at +1500ms
+        ))
+        out.write(ByteArray(80_000))
+
+        // Cluster 2 at 10_000 ms: Audio KF at +0ms, Video P-frame ONLY (flags=0x00 -> NO video keyframe!)
+        val c2Offset = out.size().toLong()
+        out.write(byteArrayOf(
+            0x1F, 0x43, 0xB6.toByte(), 0x75, 0x01, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00,
+            0xE7.toByte(), 0x82.toByte(), 0x27, 0x10, // 10000 ms
+            0xA3.toByte(), 0x85.toByte(), 0x82.toByte(), 0x00, 0x00, 0x80.toByte(), 0x22, // Audio KF at +0ms
+            0xA3.toByte(), 0x85.toByte(), 0x81.toByte(), 0x00, 0x20, 0x00, 0x44 // Video P-frame (flags=0x00)
+        ))
+        out.write(ByteArray(60_000))
+        mkv.writeBytes(out.toByteArray())
+
+        val seekMap = MkvClusterSeekMap(mkv, 15_000_000L)
+        assertTrue(seekMap.isSeekable)
+
+        // Seeking to 10.5s must avoid Cluster 2 (no video keyframe -> freezes video!) and align to Cluster 1's video keyframe (8000+1500 = 9500ms)
+        val pts = seekMap.getSeekPoints(10_500_000L)
+        assertEquals(c1Offset, pts.first.position)
+        assertEquals(9_500_000L, pts.first.timeUs)
+        assertTrue(pts.first.position != c2Offset)
+        assertTrue(pts.first.position > c0Offset)
+    }
 }

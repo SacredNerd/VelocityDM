@@ -18,6 +18,7 @@ import android.provider.Settings
 import android.util.LruCache
 import android.widget.Toast
 import androidx.core.content.ContextCompat
+import androidx.core.content.FileProvider
 import com.velocitydm.feature.filemanager.data.FileTypeClassifier
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
@@ -130,7 +131,7 @@ internal object ApkIconCache {
     }
 }
 
-internal object ApkSplitInstaller {
+object ApkSplitInstaller {
 
     internal fun isSafeApkEntryPath(entryName: String): Boolean {
         if (entryName.isBlank() || entryName.contains('\u0000')) return false
@@ -161,7 +162,7 @@ internal object ApkSplitInstaller {
         }
     }
 
-    fun pickBaseApkZipEntry(entries: List<java.util.zip.ZipEntry>): java.util.zip.ZipEntry? {
+    internal fun pickBaseApkZipEntry(entries: List<java.util.zip.ZipEntry>): java.util.zip.ZipEntry? {
         val apkEntries = entries.filter { !it.isDirectory && it.name.endsWith(".apk", ignoreCase = true) }
         if (apkEntries.isEmpty()) return null
         return apkEntries.firstOrNull {
@@ -191,7 +192,7 @@ internal object ApkSplitInstaller {
         }
     }
 
-    suspend fun parseApkBundle(context: Context, file: File, fallbackName: String): ParsedApkBundle =
+    internal suspend fun parseApkBundle(context: Context, file: File, fallbackName: String): ParsedApkBundle =
         withContext(Dispatchers.IO) {
             val ext = FileTypeClassifier.extensionOf(file.name)
             val pm = context.packageManager
@@ -330,36 +331,56 @@ internal object ApkSplitInstaller {
         )
     }
 
-    suspend fun installApkOrBundle(context: Context, file: File): Result<Unit> = withContext(Dispatchers.IO) {
+    /**
+     * Launches Android's system package installer directly for a single `.apk` URI
+     * (`file://`, bare path, or SAF/MediaStore `content://`), prompting unknown-sources
+     * permission first if needed.
+     */
+    suspend fun installSingleApkFromUri(
+        context: Context,
+        uriString: String,
+        fileName: String
+    ): Result<Unit> = withContext(Dispatchers.IO) {
         runCatching {
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O &&
-                !context.packageManager.canRequestPackageInstalls()
-            ) {
+            if (!ensureUnknownSourcesAllowed(context)) return@runCatching
+            val parsed = Uri.parse(uriString)
+            if (parsed.scheme == "file" || parsed.scheme.isNullOrBlank()) {
+                val file = File(parsed.path ?: uriString)
+                val launchUri = FileProvider.getUriForFile(
+                    context,
+                    "${context.packageName}.fileprovider",
+                    file
+                )
+                val intent = Intent(Intent.ACTION_VIEW).apply {
+                    setDataAndType(launchUri, "application/vnd.android.package-archive")
+                    addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                    if (context !is android.app.Activity) {
+                        addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                    }
+                }
                 withContext(Dispatchers.Main) {
-                    Toast.makeText(
-                        context,
-                        "Allow installing unknown apps, then tap Install again",
-                        Toast.LENGTH_LONG
-                    ).show()
-                    val intent = Intent(
-                        Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
-                        Uri.parse("package:${context.packageName}")
-                    ).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
                     context.startActivity(intent)
                 }
                 return@runCatching
             }
 
-            val ext = FileTypeClassifier.extensionOf(file.name)
-            val installer = context.packageManager.packageInstaller
-            val params = PackageInstaller.SessionParams(PackageInstaller.SessionParams.MODE_FULL_INSTALL)
-            val sessionId = installer.createSession(params)
-            val session = installer.openSession(sessionId)
-            val appCtx = context.applicationContext
-            var receiver: BroadcastReceiver? = null
-            var committed = false
+            commitPackageInstallerSession(context) { session ->
+                context.contentResolver.openInputStream(parsed)?.use { input ->
+                    session.openWrite("base.apk", 0L, -1L).use { out ->
+                        input.copyTo(out, 64 * 1024)
+                        session.fsync(out)
+                    }
+                } ?: error("Unable to open APK stream for $fileName")
+            }
+        }.onFailure { if (it is CancellationException) throw it }
+    }
 
-            try {
+    /** Installs a single `.apk` or split bundle (`.apks` / `.xapk` / `.apkm`) via system PackageInstaller. */
+    suspend fun installApkOrBundle(context: Context, file: File): Result<Unit> = withContext(Dispatchers.IO) {
+        runCatching {
+            if (!ensureUnknownSourcesAllowed(context)) return@runCatching
+            val ext = FileTypeClassifier.extensionOf(file.name)
+            commitPackageInstallerSession(context) { session ->
                 if (ext == "apk") {
                     val len = file.length().takeIf { it > 0L } ?: -1L
                     session.openWrite("base.apk", 0L, len).use { out ->
@@ -388,60 +409,98 @@ internal object ApkSplitInstaller {
                         }
                     }
                 }
-
-                val action = "${context.packageName}.ACTION_APK_INSTALL_$sessionId"
-                val installReceiver = object : BroadcastReceiver() {
-                    override fun onReceive(ctx: Context, intent: Intent) {
-                        val status = intent.getIntExtra(PackageInstaller.EXTRA_STATUS, -1)
-                        if (status == PackageInstaller.STATUS_PENDING_USER_ACTION) {
-                            @Suppress("DEPRECATION")
-                            val confirmIntent = intent.getParcelableExtra<Intent>(Intent.EXTRA_INTENT)
-                            if (confirmIntent != null) {
-                                confirmIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                                runCatching { appCtx.startActivity(confirmIntent) }.onFailure { err ->
-                                    runCatching { appCtx.unregisterReceiver(this) }
-                                    runCatching { appCtx.packageManager.packageInstaller.abandonSession(sessionId) }
-                                    Toast.makeText(
-                                        appCtx,
-                                        err.localizedMessage ?: "Unable to launch installer",
-                                        Toast.LENGTH_SHORT
-                                    ).show()
-                                }
-                            }
-                        } else {
-                            val msg = intent.getStringExtra(PackageInstaller.EXTRA_STATUS_MESSAGE)
-                            if (status == PackageInstaller.STATUS_SUCCESS) {
-                                Toast.makeText(appCtx, "Installed successfully", Toast.LENGTH_SHORT).show()
-                            } else if (status != PackageInstaller.STATUS_FAILURE_ABORTED) {
-                                Toast.makeText(appCtx, msg ?: "Install failed ($status)", Toast.LENGTH_SHORT).show()
-                            }
-                            runCatching { appCtx.unregisterReceiver(this) }
-                        }
-                    }
-                }
-                ContextCompat.registerReceiver(
-                    appCtx,
-                    installReceiver,
-                    IntentFilter(action),
-                    ContextCompat.RECEIVER_NOT_EXPORTED
-                )
-                receiver = installReceiver
-
-                val callbackIntent = Intent(action).setPackage(appCtx.packageName)
-                val piFlags = PendingIntent.FLAG_UPDATE_CURRENT or
-                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) PendingIntent.FLAG_MUTABLE else 0
-                val pendingIntent = PendingIntent.getBroadcast(appCtx, sessionId, callbackIntent, piFlags)
-                session.commit(pendingIntent.intentSender)
-                committed = true
-            } catch (t: Throwable) {
-                receiver?.let { runCatching { appCtx.unregisterReceiver(it) } }
-                if (!committed) {
-                    runCatching { session.abandon() }
-                }
-                throw t
-            } finally {
-                runCatching { session.close() }
             }
         }.onFailure { if (it is CancellationException) throw it }
+    }
+
+    private suspend fun ensureUnknownSourcesAllowed(context: Context): Boolean {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O &&
+            !context.packageManager.canRequestPackageInstalls()
+        ) {
+            withContext(Dispatchers.Main) {
+                Toast.makeText(
+                    context,
+                    "Allow installing unknown apps, then tap Install again",
+                    Toast.LENGTH_LONG
+                ).show()
+                val intent = Intent(
+                    Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
+                    Uri.parse("package:${context.packageName}")
+                ).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                context.startActivity(intent)
+            }
+            return false
+        }
+        return true
+    }
+
+    private fun commitPackageInstallerSession(
+        context: Context,
+        writeSessionEntries: (PackageInstaller.Session) -> Unit
+    ) {
+        val installer = context.packageManager.packageInstaller
+        val params = PackageInstaller.SessionParams(PackageInstaller.SessionParams.MODE_FULL_INSTALL)
+        val sessionId = installer.createSession(params)
+        val session = installer.openSession(sessionId)
+        val appCtx = context.applicationContext
+        var receiver: BroadcastReceiver? = null
+        var committed = false
+
+        try {
+            writeSessionEntries(session)
+
+            val action = "${context.packageName}.ACTION_APK_INSTALL_$sessionId"
+            val installReceiver = object : BroadcastReceiver() {
+                override fun onReceive(ctx: Context, intent: Intent) {
+                    val status = intent.getIntExtra(PackageInstaller.EXTRA_STATUS, -1)
+                    if (status == PackageInstaller.STATUS_PENDING_USER_ACTION) {
+                        @Suppress("DEPRECATION")
+                        val confirmIntent = intent.getParcelableExtra<Intent>(Intent.EXTRA_INTENT)
+                        if (confirmIntent != null) {
+                            confirmIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                            runCatching { appCtx.startActivity(confirmIntent) }.onFailure { err ->
+                                runCatching { appCtx.unregisterReceiver(this) }
+                                runCatching { appCtx.packageManager.packageInstaller.abandonSession(sessionId) }
+                                Toast.makeText(
+                                    appCtx,
+                                    err.localizedMessage ?: "Unable to launch installer",
+                                    Toast.LENGTH_SHORT
+                                ).show()
+                            }
+                        }
+                    } else {
+                        val msg = intent.getStringExtra(PackageInstaller.EXTRA_STATUS_MESSAGE)
+                        if (status == PackageInstaller.STATUS_SUCCESS) {
+                            Toast.makeText(appCtx, "Installed successfully", Toast.LENGTH_SHORT).show()
+                        } else if (status != PackageInstaller.STATUS_FAILURE_ABORTED) {
+                            Toast.makeText(appCtx, msg ?: "Install failed ($status)", Toast.LENGTH_SHORT).show()
+                        }
+                        runCatching { appCtx.unregisterReceiver(this) }
+                    }
+                }
+            }
+            ContextCompat.registerReceiver(
+                appCtx,
+                installReceiver,
+                IntentFilter(action),
+                ContextCompat.RECEIVER_NOT_EXPORTED
+            )
+            receiver = installReceiver
+
+            val callbackIntent = Intent(action).setPackage(appCtx.packageName)
+            val piFlags = PendingIntent.FLAG_UPDATE_CURRENT or
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) PendingIntent.FLAG_MUTABLE else 0
+            val pendingIntent = PendingIntent.getBroadcast(appCtx, sessionId, callbackIntent, piFlags)
+            session.commit(pendingIntent.intentSender)
+            committed = true
+        } catch (t: Throwable) {
+            receiver?.let { runCatching { appCtx.unregisterReceiver(it) } }
+            if (!committed) {
+                runCatching { session.abandon() }
+            }
+            throw t
+        } finally {
+            runCatching { session.close() }
+        }
     }
 }

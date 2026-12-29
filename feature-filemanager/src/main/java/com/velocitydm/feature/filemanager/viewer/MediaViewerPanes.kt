@@ -1,6 +1,7 @@
 package com.velocitydm.feature.filemanager.viewer
 
 import android.app.Activity
+import android.app.ActivityManager
 import android.content.Context
 import android.content.ContextWrapper
 import android.content.pm.ActivityInfo
@@ -8,10 +9,13 @@ import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.media.AudioManager
 import android.media.MediaMetadataRetriever
+import android.media.ThumbnailUtils
 import android.net.Uri
 import android.os.Build
 import android.provider.Settings
 import android.util.Log
+import android.util.LruCache
+import android.util.Size
 import android.view.SurfaceHolder
 import android.view.SurfaceView
 import android.view.WindowManager
@@ -39,6 +43,7 @@ import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
 import androidx.media3.extractor.DefaultExtractorsFactory
 import okhttp3.OkHttpClient
 import java.util.concurrent.TimeUnit
+import androidx.activity.compose.BackHandler
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.FastOutSlowInEasing
@@ -50,6 +55,8 @@ import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.scaleIn
 import androidx.compose.animation.scaleOut
+import androidx.compose.animation.slideInHorizontally
+import androidx.compose.animation.slideOutHorizontally
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.Image
@@ -67,15 +74,26 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.WindowInsetsSides
 import androidx.compose.foundation.layout.aspectRatio
+import androidx.compose.foundation.layout.displayCutout
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.navigationBars
+import androidx.compose.foundation.layout.offset
+import androidx.compose.foundation.layout.only
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.sizeIn
+import androidx.compose.foundation.layout.union
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.itemsIndexed
@@ -96,6 +114,7 @@ import androidx.compose.material.icons.filled.Brightness6
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.ClosedCaption
 import androidx.compose.material.icons.filled.ClosedCaptionOff
+import androidx.compose.material.icons.filled.Headphones
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.Forward10
 import androidx.compose.material.icons.filled.Lock
@@ -138,6 +157,7 @@ import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.rememberUpdatedState
@@ -164,6 +184,7 @@ import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.layout.onSizeChanged
@@ -183,6 +204,7 @@ import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.Popup
 import androidx.compose.ui.window.PopupPositionProvider
 import kotlin.math.abs
+import kotlin.math.roundToInt
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.compose.ui.viewinterop.AndroidView
 import com.velocitydm.core.ui.components.NeoPopBadge
@@ -190,11 +212,13 @@ import com.velocitydm.core.ui.components.NeoPopButton
 import com.velocitydm.core.ui.theme.NeoPopTypography
 import com.velocitydm.core.ui.theme.ObsidianColors
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.asCoroutineDispatcher
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
 import java.util.Locale
+import java.util.concurrent.Executors
 
 private enum class VideoFitMode(val label: String) {
     FIT("FIT"),
@@ -229,11 +253,16 @@ class VideoTrackBridge {
     var subtitleTracks by mutableStateOf<List<MediaTrackOption>>(emptyList())
     var subtitlesVisible by mutableStateOf(true)
     var orientationMode by mutableStateOf(VideoOrientationMode.AUTO)
+    var controlsInteractionTick by mutableIntStateOf(0)
     var selectAudioTrack: ((MediaTrackOption) -> Unit)? = null
     var selectSubtitleTrack: ((MediaTrackOption) -> Unit)? = null
     var disableSubtitles: (() -> Unit)? = null
     var applyExternalSubtitle: ((File) -> Unit)? = null
     var selectOrientationMode: ((VideoOrientationMode) -> Unit)? = null
+    var togglePlayPause: (() -> Unit)? = null
+    var play: (() -> Unit)? = null
+    var pause: (() -> Unit)? = null
+    var seekByMs: ((Int) -> Unit)? = null
 }
 
 private tailrec fun Context.findActivity(): Activity? = when (this) {
@@ -255,6 +284,9 @@ fun VideoPlayerPane(
     onHideControls: () -> Unit,
     onOpenWithExternal: () -> Unit,
     trackBridge: VideoTrackBridge? = null,
+    isInPictureInPictureMode: Boolean = false,
+    isMenuOpen: Boolean = false,
+    onPlaybackStateChanged: (isPlaying: Boolean, aspectRatio: Float, backgroundPlay: Boolean) -> Unit = { _, _, _ -> },
     modifier: Modifier = Modifier
 ) {
     val context = LocalContext.current
@@ -271,12 +303,20 @@ fun VideoPlayerPane(
     var isPrepared by remember { mutableStateOf(false) }
     var isPlaying by remember { mutableStateOf(false) }
     var isMuted by remember { mutableStateOf(initialPrefs.isMuted) }
+    var backgroundPlay by remember { mutableStateOf(initialPrefs.backgroundPlay) }
     var speed by remember { mutableFloatStateOf(initialPrefs.speed) }
     var durationMs by remember { mutableIntStateOf(0) }
     var positionMs by remember { mutableIntStateOf(0) }
     var videoAspect by remember { mutableFloatStateOf(16f / 9f) }
-    // Default to FIT for both local and streaming videos on launch
-    var fitMode by remember(item) { mutableStateOf(VideoFitMode.FIT) }
+    var isHorizontalVideo by remember(item) { mutableStateOf(true) }
+    var userOverrodeFitMode by remember(item) { mutableStateOf(false) }
+    var fitMode by remember(item) {
+        mutableStateOf(
+            VideoFitMode.entries.firstOrNull {
+                it.name == VideoPlaybackPrefs.loadFitMode(context, isHorizontal = true)
+            } ?: VideoFitMode.FILL
+        )
+    }
     var orientationMode by remember { mutableStateOf(VideoOrientationMode.AUTO) }
     var showUnlockOverlay by remember { mutableStateOf(false) }
     var errorMessage by remember { mutableStateOf<String?>(null) }
@@ -292,6 +332,108 @@ fun VideoPlayerPane(
 
     var containerWidthPx by remember { mutableIntStateOf(1) }
     var containerHeightPx by remember { mutableIntStateOf(1) }
+    var controlsInteractionTick by remember { mutableIntStateOf(0) }
+    var isScrubbingSeekBar by remember { mutableStateOf(false) }
+    var previewScrubPositionMs by remember { mutableStateOf<Int?>(null) }
+    var scrubDragFraction by remember { mutableStateOf<Float?>(null) }
+    var previewScrubBitmap by remember { mutableStateOf<Bitmap?>(null) }
+    var notificationThumb by remember(item) { mutableStateOf<Bitmap?>(null) }
+
+    val supportsSeekFramePreview = remember(context, item, isInPictureInPictureMode) {
+        if (isInPictureInPictureMode || Build.VERSION.SDK_INT < Build.VERSION_CODES.O_MR1) {
+            false
+        } else {
+            val am = context.getSystemService(Context.ACTIVITY_SERVICE) as? ActivityManager
+            val capableHardware = (am?.isLowRamDevice != true) && Runtime.getRuntime().availableProcessors() >= 4
+            val hasLocalFile = item.localPath?.let { File(it) }?.let { it.exists() && it.isFile } == true
+            val hasLocalUri = !item.contentUri.isNullOrBlank() &&
+                !item.contentUri.startsWith("http", ignoreCase = true)
+            capableHardware && (hasLocalFile || hasLocalUri)
+        }
+    }
+
+    val scrubPreviewCache = remember(item) { object : LruCache<Int, Bitmap>(32) {} }
+    var scrubRetriever by remember(item) { mutableStateOf<MediaMetadataRetriever?>(null) }
+    var scrubDispatcher by remember(item) { mutableStateOf<kotlinx.coroutines.ExecutorCoroutineDispatcher?>(null) }
+
+    DisposableEffect(item, supportsSeekFramePreview) {
+        if (!supportsSeekFramePreview) {
+            scrubRetriever = null
+            scrubDispatcher = null
+            return@DisposableEffect onDispose {}
+        }
+        val dispatcher = Executors.newSingleThreadExecutor { r ->
+            Thread(r, "VelocityScrubPreview").apply { isDaemon = true }
+        }.asCoroutineDispatcher()
+        scrubDispatcher = dispatcher
+        val retriever = MediaMetadataRetriever()
+        val opened = runCatching {
+            val file = item.localPath?.let { File(it) }?.takeIf { it.exists() && it.isFile }
+            if (file != null) {
+                retriever.setDataSource(file.absolutePath)
+                true
+            } else if (!item.contentUri.isNullOrBlank()) {
+                retriever.setDataSource(context, Uri.parse(item.contentUri))
+                true
+            } else {
+                false
+            }
+        }.getOrDefault(false)
+        if (opened) {
+            scrubRetriever = retriever
+        } else {
+            runCatching { retriever.release() }
+            scrubRetriever = null
+        }
+        onDispose {
+            scrubRetriever = null
+            scrubDispatcher = null
+            runCatching {
+                Thread {
+                    runCatching { retriever.release() }
+                    runCatching { dispatcher.close() }
+                }.start()
+            }
+        }
+    }
+
+    LaunchedEffect(previewScrubPositionMs, isScrubbingSeekBar, supportsSeekFramePreview, scrubRetriever, durationMs) {
+        val targetMs = previewScrubPositionMs
+        if (!isScrubbingSeekBar || targetMs == null || !supportsSeekFramePreview || durationMs <= 0) {
+            if (!isScrubbingSeekBar) {
+                previewScrubBitmap = null
+            }
+            return@LaunchedEffect
+        }
+        val stepMs = (durationMs / 180).coerceIn(500, 2500)
+        val bucketMs = (targetMs / stepMs) * stepMs
+        val cached = synchronized(scrubPreviewCache) { scrubPreviewCache.get(bucketMs) }
+        if (cached != null) {
+            previewScrubBitmap = cached
+            return@LaunchedEffect
+        }
+        val ret = scrubRetriever ?: return@LaunchedEffect
+        val disp = scrubDispatcher ?: return@LaunchedEffect
+        delay(35L)
+        val bmp = withContext(disp) {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O_MR1) {
+                runCatching {
+                    ret.getScaledFrameAtTime(
+                        bucketMs.toLong() * 1000L,
+                        MediaMetadataRetriever.OPTION_CLOSEST_SYNC,
+                        320,
+                        180
+                    )
+                }.getOrNull()
+            } else {
+                null
+            }
+        }
+        if (bmp != null) {
+            synchronized(scrubPreviewCache) { scrubPreviewCache.put(bucketMs, bmp) }
+            previewScrubBitmap = bmp
+        }
+    }
 
     // Gesture HUD states
     var seekHudText by remember { mutableStateOf<String?>(null) }
@@ -335,24 +477,44 @@ fun VideoPlayerPane(
     }
 
     // Persist global video player options whenever changed
-    LaunchedEffect(speed, subtitlesVisible, isMuted) {
+    LaunchedEffect(speed, subtitlesVisible, isMuted, backgroundPlay) {
         VideoPlaybackPrefs.savePlayerOptions(
             context = context,
             speed = speed,
             subtitlesVisible = subtitlesVisible,
-            isMuted = isMuted
+            isMuted = isMuted,
+            backgroundPlay = backgroundPlay
         )
     }
 
-    // Save current video position when app is paused/backgrounded
+    // Load thumbnail once if background play or PiP needs notification artwork
+    LaunchedEffect(item, backgroundPlay, isInPictureInPictureMode) {
+        if ((backgroundPlay || isInPictureInPictureMode) && notificationThumb == null) {
+            notificationThumb = loadVideoThumbnailBitmap(context, item)
+        }
+    }
+
+    // Notify host Activity of playback, aspect, and background-play state for PiP
+    LaunchedEffect(isPlaying, videoAspect, backgroundPlay) {
+        onPlaybackStateChanged(isPlaying, videoAspect, backgroundPlay)
+    }
+
+    // Save current video position when app is paused/backgrounded, and pause on stop unless background play or PiP is active
     val lifecycleOwner = LocalLifecycleOwner.current
-    DisposableEffect(lifecycleOwner, exoPlayer, currentVideoKey) {
+    DisposableEffect(lifecycleOwner, exoPlayer, currentVideoKey, backgroundPlay, activity) {
         val observer = LifecycleEventObserver { _, event ->
             if (event == Lifecycle.Event.ON_PAUSE || event == Lifecycle.Event.ON_STOP) {
                 val exo = exoPlayer ?: return@LifecycleEventObserver
                 val cur = exo.currentPosition.coerceAtLeast(0L)
                 val dur = exo.duration.coerceAtLeast(0L)
                 VideoPlaybackPrefs.savePosition(context, currentVideoKey, cur, dur)
+                if (event == Lifecycle.Event.ON_STOP &&
+                    !backgroundPlay &&
+                    activity?.isInPictureInPictureMode != true &&
+                    exo.isPlaying
+                ) {
+                    exo.pause()
+                }
             }
         }
         lifecycleOwner.lifecycle.addObserver(observer)
@@ -441,6 +603,13 @@ fun VideoPlayerPane(
                 if (vw > 0 && vh > 0) {
                     val computedAspect = (vw.toFloat() * videoSize.pixelWidthHeightRatio) / vh.toFloat()
                     videoAspect = computedAspect
+                    val horizontal = vw >= vh
+                    isHorizontalVideo = horizontal
+                    if (!userOverrodeFitMode) {
+                        val savedName = VideoPlaybackPrefs.loadFitMode(context, isHorizontal = horizontal)
+                        fitMode = VideoFitMode.entries.firstOrNull { it.name == savedName }
+                            ?: if (horizontal) VideoFitMode.FILL else VideoFitMode.FIT
+                    }
                     if (orientationMode == VideoOrientationMode.AUTO) {
                         applyRequestedOrientation(VideoOrientationMode.AUTO, computedAspect)
                     }
@@ -654,10 +823,19 @@ fun VideoPlayerPane(
         val exo = exoPlayer ?: return
         exo.seekTo(clamped.toLong())
         VideoPlaybackPrefs.savePosition(context, currentVideoKey, clamped.toLong(), exo.duration.coerceAtLeast(0L))
+        if (backgroundPlay || isInPictureInPictureMode) {
+            val cur = VideoPlaybackNotificationBridge.state
+            if (cur.active) {
+                VideoPlaybackNotificationBridge.updateState(
+                    context,
+                    cur.copy(positionMs = clamped.toLong(), durationMs = exo.duration.coerceAtLeast(0L))
+                )
+            }
+        }
     }
 
     // Sync track & orientation state/callbacks to triple-dot menu bridge
-    LaunchedEffect(trackBridge, audioTracks, subtitleTracks, subtitlesVisible, orientationMode, exoPlayer) {
+    LaunchedEffect(trackBridge, audioTracks, subtitleTracks, subtitlesVisible, orientationMode, exoPlayer, currentIndex, hasSiblings) {
         val bridge = trackBridge ?: return@LaunchedEffect
         bridge.audioTracks = audioTracks
         bridge.subtitleTracks = subtitleTracks
@@ -704,29 +882,128 @@ fun VideoPlayerPane(
             subtitlesVisible = true
             externalSubtitleOverride = srtFile
         }
+        bridge.togglePlayPause = {
+            val exo = exoPlayer
+            if (exo != null) {
+                if (exo.isPlaying) {
+                    exo.pause()
+                } else {
+                    MusicPlaybackController.getInstance(context).stopAndRelease()
+                    exo.play()
+                }
+            }
+        }
+        bridge.play = {
+            exoPlayer?.let { exo ->
+                MusicPlaybackController.getInstance(context).stopAndRelease()
+                exo.play()
+            }
+        }
+        bridge.pause = {
+            exoPlayer?.pause()
+        }
+        bridge.seekByMs = { deltaMs ->
+            val exo = exoPlayer
+            if (exo != null) {
+                val dur = exo.duration.coerceAtLeast(0L).toInt()
+                val cur = exo.currentPosition.coerceAtLeast(0L).toInt()
+                val next = if (dur > 0) (cur + deltaMs).coerceIn(0, dur) else (cur + deltaMs).coerceAtLeast(0)
+                seekVideoTo(next)
+                seekHudZone = if (deltaMs < 0) -1 else 1
+                seekHudText = if (deltaMs < 0) "-10s" else "+10s"
+            }
+        }
     }
 
-    LaunchedEffect(isPlaying, isPrepared, currentVideoKey) {
+    // Bind active VideoPlayerPane callbacks to background/PiP notification service
+    DisposableEffect(context, exoPlayer, item, currentVideoKey) {
+        VideoPlaybackNotificationBridge.onPlay = {
+            exoPlayer?.let { exo ->
+                MusicPlaybackController.getInstance(context).stopAndRelease()
+                exo.play()
+            }
+        }
+        VideoPlaybackNotificationBridge.onPause = {
+            exoPlayer?.pause()
+        }
+        VideoPlaybackNotificationBridge.onRewind10s = {
+            exoPlayer?.let { exo ->
+                val dur = exo.duration.coerceAtLeast(0L).toInt()
+                val cur = exo.currentPosition.coerceAtLeast(0L).toInt()
+                val next = if (dur > 0) (cur - 10_000).coerceIn(0, dur) else (cur - 10_000).coerceAtLeast(0)
+                seekVideoTo(next)
+            }
+        }
+        VideoPlaybackNotificationBridge.onForward10s = {
+            exoPlayer?.let { exo ->
+                val dur = exo.duration.coerceAtLeast(0L).toInt()
+                val cur = exo.currentPosition.coerceAtLeast(0L).toInt()
+                val next = if (dur > 0) (cur + 10_000).coerceIn(0, dur) else (cur + 10_000).coerceAtLeast(0)
+                seekVideoTo(next)
+            }
+        }
+        VideoPlaybackNotificationBridge.onSeekToMs = { targetMs ->
+            seekVideoTo(targetMs.toInt())
+        }
+        VideoPlaybackNotificationBridge.onStop = {
+            exoPlayer?.pause()
+            backgroundPlay = false
+        }
+        onDispose {
+            VideoPlaybackNotificationBridge.clear(context)
+        }
+    }
+
+    LaunchedEffect(item, isPrepared, isPlaying, backgroundPlay, isInPictureInPictureMode, speed, notificationThumb) {
+        val exo = exoPlayer
+        VideoPlaybackNotificationBridge.updateState(
+            context,
+            VideoMediaState(
+                active = true,
+                title = item.displayName.substringBeforeLast('.'),
+                positionMs = exo?.currentPosition?.coerceAtLeast(0L) ?: positionMs.toLong(),
+                durationMs = exo?.duration?.coerceAtLeast(0L) ?: durationMs.toLong(),
+                speed = speed,
+                isPlaying = isPlaying,
+                backgroundPlay = backgroundPlay,
+                inPipMode = isInPictureInPictureMode,
+                thumbnail = notificationThumb
+            )
+        )
+    }
+
+    LaunchedEffect(isPlaying, isPrepared, currentVideoKey, backgroundPlay, isInPictureInPictureMode) {
         var tick = 0
         while (isPlaying && isPrepared) {
             if (System.currentTimeMillis() - lastSeekWallMs > 1_000L) {
                 val curLong = exoPlayer?.currentPosition ?: positionMs.toLong()
-                val durLong = exoPlayer?.duration?.coerceAtLeast(0L) ?: durationMs.toLong()
+                val durLong = exoPlayer?.duration?.coerceAtLeast(0L) ?: durationMs.toInt().toLong()
                 positionMs = curLong.toInt()
                 durationMs = durLong.toInt()
                 tick++
                 if (tick % 8 == 0) {
                     VideoPlaybackPrefs.savePosition(context, currentVideoKey, curLong, durLong)
                 }
+                if ((backgroundPlay || isInPictureInPictureMode) && tick % 4 == 0) {
+                    VideoPlaybackNotificationBridge.updateState(
+                        context,
+                        VideoPlaybackNotificationBridge.state.copy(
+                            positionMs = curLong,
+                            durationMs = durLong,
+                            isPlaying = true
+                        )
+                    )
+                }
             }
             delay(250L)
         }
     }
 
-    // Auto-hide controls while playing
-    LaunchedEffect(showControls, isPlaying, isLocked) {
-        if (showControls && isPlaying && !isLocked) {
-            delay(3500L)
+    // Auto-hide controls while playing; pause timer while user is interacting with controls, scrubbing, or menus
+    val externalInteractionTick = trackBridge?.controlsInteractionTick ?: 0
+    LaunchedEffect(showControls, isPlaying, isLocked, controlsInteractionTick, externalInteractionTick, isScrubbingSeekBar, isMenuOpen) {
+        if (showControls && isPlaying && !isLocked && !isScrubbingSeekBar && !isMenuOpen) {
+            delay(4000L)
             onHideControls()
         }
     }
@@ -768,9 +1045,10 @@ fun VideoPlayerPane(
                 containerWidthPx = it.width.coerceAtLeast(1)
                 containerHeightPx = it.height.coerceAtLeast(1)
             }
-            .pointerInput(currentIndex, durationMs, isPlaying, isLocked) {
+            .pointerInput(currentIndex, durationMs, isPlaying, isLocked, isInPictureInPictureMode) {
                 detectTapGestures(
                     onTap = {
+                        if (isInPictureInPictureMode) return@detectTapGestures
                         if (isLocked) {
                             showUnlockOverlay = !showUnlockOverlay
                         } else {
@@ -778,6 +1056,7 @@ fun VideoPlayerPane(
                         }
                     },
                     onDoubleTap = { offset ->
+                        if (isInPictureInPictureMode) return@detectTapGestures
                         if (isLocked) {
                             showUnlockOverlay = true
                             return@detectTapGestures
@@ -812,7 +1091,7 @@ fun VideoPlayerPane(
                     }
                 )
             }
-            .pointerInput(activity, audioManager, isLocked) {
+            .pointerInput(activity, audioManager, isLocked, isInPictureInPictureMode) {
                 var activeSide = 0
                 var brightnessAcc = -1f
                 var volumeAcc = 0f
@@ -820,6 +1099,10 @@ fun VideoPlayerPane(
 
                 detectVerticalDragGestures(
                     onDragStart = { startOffset ->
+                        if (isInPictureInPictureMode) {
+                            activeSide = 0
+                            return@detectVerticalDragGestures
+                        }
                         if (isLocked) {
                             activeSide = 0
                             showUnlockOverlay = true
@@ -956,6 +1239,11 @@ fun VideoPlayerPane(
                 textAlign = TextAlign.Center,
                 modifier = Modifier
                     .align(Alignment.BottomCenter)
+                    .windowInsetsPadding(
+                        WindowInsets.navigationBars
+                            .union(WindowInsets.displayCutout)
+                            .only(WindowInsetsSides.Bottom + WindowInsetsSides.Horizontal)
+                    )
                     .padding(
                         start = 24.dp,
                         end = 24.dp,
@@ -1044,11 +1332,16 @@ fun VideoPlayerPane(
 
         // Lock screen floating Unlock pill
         androidx.compose.animation.AnimatedVisibility(
-            visible = isLocked && showUnlockOverlay && errorMessage == null,
+            visible = !isInPictureInPictureMode && isLocked && showUnlockOverlay && errorMessage == null,
             enter = fadeIn(tween(150)),
             exit = fadeOut(tween(220)),
             modifier = Modifier
                 .align(Alignment.BottomCenter)
+                .windowInsetsPadding(
+                    WindowInsets.navigationBars
+                        .union(WindowInsets.displayCutout)
+                        .only(WindowInsetsSides.Bottom + WindowInsetsSides.Horizontal)
+                )
                 .padding(bottom = 28.dp)
         ) {
             val unlockShape = RoundedCornerShape(22.dp)
@@ -1090,17 +1383,76 @@ fun VideoPlayerPane(
             blurRadius = 4f
         )
         androidx.compose.animation.AnimatedVisibility(
-            visible = showControls && !isLocked && errorMessage == null,
+            visible = !isInPictureInPictureMode && showControls && !isLocked && errorMessage == null,
             enter = fadeIn(tween(180)),
             exit = fadeOut(tween(240)),
             modifier = Modifier
                 .align(Alignment.BottomCenter)
+                .windowInsetsPadding(
+                    WindowInsets.navigationBars
+                        .union(WindowInsets.displayCutout)
+                        .only(WindowInsetsSides.Bottom + WindowInsetsSides.Horizontal)
+                )
                 .padding(horizontal = 14.dp, vertical = 10.dp)
         ) {
             Column(
-                modifier = Modifier.fillMaxWidth(),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .pointerInput(Unit) {
+                        awaitPointerEventScope {
+                            while (true) {
+                                awaitPointerEvent(PointerEventPass.Initial)
+                                controlsInteractionTick++
+                            }
+                        }
+                    },
                 verticalArrangement = Arrangement.spacedBy(4.dp)
             ) {
+                // Capable-device frame preview / scrub timestamp popup above SeekBar
+                val activePreviewMs = previewScrubPositionMs
+                val activeDragFrac = scrubDragFraction
+                if (isScrubbingSeekBar && activePreviewMs != null && activeDragFrac != null) {
+                    BoxWithConstraints(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(bottom = 4.dp)
+                    ) {
+                        val cardWidthDp = if (previewScrubBitmap != null) 136.dp else 72.dp
+                        val clampedCenterFraction = activeDragFrac.coerceIn(0f, 1f)
+                        val offsetX = ((maxWidth - cardWidthDp) * clampedCenterFraction).coerceAtLeast(0.dp)
+                        val thumbBmp = previewScrubBitmap
+                        val cardShape = RoundedCornerShape(8.dp)
+                        Column(
+                            modifier = Modifier
+                                .offset(x = offsetX)
+                                .width(cardWidthDp)
+                                .clip(cardShape)
+                                .background(ObsidianColors.ElevatedCard.copy(alpha = 0.92f), cardShape)
+                                .border(1.5.dp, ObsidianColors.ElectricMint, cardShape),
+                            horizontalAlignment = Alignment.CenterHorizontally
+                        ) {
+                            if (thumbBmp != null) {
+                                Image(
+                                    bitmap = thumbBmp.asImageBitmap(),
+                                    contentDescription = formatDurationMs(activePreviewMs),
+                                    contentScale = ContentScale.Crop,
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .height(76.dp)
+                                )
+                            }
+                            Text(
+                                text = formatDurationMs(activePreviewMs),
+                                style = NeoPopTypography.MetricSmall.copy(
+                                    fontSize = 11.sp,
+                                    color = ObsidianColors.ElectricMint
+                                ),
+                                modifier = Modifier.padding(horizontal = 6.dp, vertical = 3.dp)
+                            )
+                        }
+                    }
+                }
+
                 // Seekbar flanked by current position and total duration
                 Row(
                     modifier = Modifier.fillMaxWidth(),
@@ -1108,10 +1460,10 @@ fun VideoPlayerPane(
                     horizontalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
                     Text(
-                        text = formatDurationMs(positionMs),
+                        text = formatDurationMs(previewScrubPositionMs ?: positionMs),
                         style = NeoPopTypography.MetricSmall.copy(
                             fontSize = 11.sp,
-                            color = ObsidianColors.PureWhite,
+                            color = if (previewScrubPositionMs != null) ObsidianColors.ElectricMint else ObsidianColors.PureWhite,
                             shadow = controlTextShadow
                         ),
                         maxLines = 1
@@ -1119,7 +1471,16 @@ fun VideoPlayerPane(
                     SlimVideoSeekBar(
                         positionMs = positionMs,
                         durationMs = durationMs,
-                        onSeek = { target -> seekVideoTo(target) },
+                        onPreviewPositionMs = { previewScrubPositionMs = it },
+                        onDragStateChange = { active, frac ->
+                            isScrubbingSeekBar = active
+                            scrubDragFraction = frac
+                            controlsInteractionTick++
+                        },
+                        onSeek = { target ->
+                            controlsInteractionTick++
+                            seekVideoTo(target)
+                        },
                         modifier = Modifier.weight(1f)
                     )
                     Text(
@@ -1139,7 +1500,7 @@ fun VideoPlayerPane(
                         .fillMaxWidth()
                         .padding(top = 2.dp)
                 ) {
-                    // Left group: Screen Lock + Audio Mute
+                    // Left group: Screen Lock + Audio Mute + Background Play
                     Row(
                         modifier = Modifier.align(Alignment.CenterStart),
                         verticalAlignment = Alignment.CenterVertically,
@@ -1174,6 +1535,22 @@ fun VideoPlayerPane(
                                 if (isMuted) Icons.AutoMirrored.Filled.VolumeOff else Icons.AutoMirrored.Filled.VolumeUp,
                                 "Mute",
                                 tint = if (isMuted) ObsidianColors.CoralRed else ObsidianColors.PureWhite,
+                                modifier = Modifier.size(19.dp)
+                            )
+                        }
+
+                        IconButton(
+                            onClick = {
+                                backgroundPlay = !backgroundPlay
+                                seekHudZone = 0
+                                seekHudText = if (backgroundPlay) "BACKGROUND PLAY ON" else "BACKGROUND PLAY OFF"
+                            },
+                            modifier = Modifier.size(32.dp)
+                        ) {
+                            Icon(
+                                Icons.Default.Headphones,
+                                "Background Play",
+                                tint = if (backgroundPlay) ObsidianColors.ElectricMint else ObsidianColors.PureWhite,
                                 modifier = Modifier.size(19.dp)
                             )
                         }
@@ -1281,6 +1658,8 @@ fun VideoPlayerPane(
                             onClick = {
                                 val next = VideoFitMode.entries[(fitMode.ordinal + 1) % VideoFitMode.entries.size]
                                 fitMode = next
+                                userOverrodeFitMode = true
+                                VideoPlaybackPrefs.saveFitMode(context, isHorizontalVideo, next.name)
                                 seekHudZone = 0
                                 seekHudText = next.label
                             },
@@ -1331,7 +1710,8 @@ fun VideoPlayerPane(
                                         context = context,
                                         speed = next,
                                         subtitlesVisible = subtitlesVisible,
-                                        isMuted = isMuted
+                                        isMuted = isMuted,
+                                        backgroundPlay = backgroundPlay
                                     )
                                     seekHudZone = 0
                                     seekHudText = "${next}x"
@@ -1358,6 +1738,8 @@ fun VideoPlayerPane(
 private fun SlimVideoSeekBar(
     positionMs: Int,
     durationMs: Int,
+    onPreviewPositionMs: (Int?) -> Unit = {},
+    onDragStateChange: (Boolean, Float?) -> Unit = { _, _ -> },
     onSeek: (Int) -> Unit,
     modifier: Modifier = Modifier
 ) {
@@ -1366,6 +1748,9 @@ private fun SlimVideoSeekBar(
     val fraction = dragFraction ?: liveFraction
     var widthPx by remember { mutableIntStateOf(1) }
     val currentDuration by rememberUpdatedState(durationMs)
+    val currentLiveFraction by rememberUpdatedState(liveFraction)
+    val currentOnPreview by rememberUpdatedState(onPreviewPositionMs)
+    val currentOnDragStateChange by rememberUpdatedState(onDragStateChange)
     val currentOnSeek by rememberUpdatedState(onSeek)
 
     Box(
@@ -1384,29 +1769,41 @@ private fun SlimVideoSeekBar(
             }
             .pointerInput(Unit) {
                 detectHorizontalDragGestures(
-                    onDragStart = { offset ->
-                        val w = widthPx
-                        if (currentDuration > 0 && w > 1) {
-                            dragFraction = (offset.x / w.toFloat()).coerceIn(0f, 1f)
+                    onDragStart = { _ ->
+                        val dur = currentDuration
+                        if (dur > 0 && widthPx > 1) {
+                            val startF = currentLiveFraction
+                            dragFraction = startF
+                            currentOnDragStateChange(true, startF)
+                            currentOnPreview((startF * dur.toDouble()).toInt())
                         }
                     },
-                    onHorizontalDrag = { change, _ ->
+                    onHorizontalDrag = { change, dragAmount ->
                         change.consume()
+                        val dur = currentDuration
                         val w = widthPx
-                        if (currentDuration > 0 && w > 1) {
-                            dragFraction = (change.position.x / w.toFloat()).coerceIn(0f, 1f)
+                        if (dur > 0 && w > 1) {
+                            val base = dragFraction ?: currentLiveFraction
+                            val next = (base + dragAmount / w.toFloat()).coerceIn(0f, 1f)
+                            dragFraction = next
+                            currentOnDragStateChange(true, next)
+                            currentOnPreview((next * dur.toDouble()).toInt())
                         }
                     },
                     onDragEnd = {
                         val dur = currentDuration
                         val f = dragFraction
                         dragFraction = null
+                        currentOnDragStateChange(false, null)
+                        currentOnPreview(null)
                         if (dur > 0 && f != null) {
                             currentOnSeek((f * dur.toDouble()).toInt())
                         }
                     },
                     onDragCancel = {
                         dragFraction = null
+                        currentOnDragStateChange(false, null)
+                        currentOnPreview(null)
                     }
                 )
             },
@@ -1435,7 +1832,7 @@ private fun SlimVideoSeekBar(
         ) {
             Box(
                 modifier = Modifier
-                    .size(10.dp)
+                    .size(if (dragFraction != null) 13.dp else 10.dp)
                     .clip(CircleShape)
                     .background(ObsidianColors.ElectricMint)
             )
@@ -1443,7 +1840,56 @@ private fun SlimVideoSeekBar(
     }
 }
 
-@OptIn(ExperimentalMaterial3Api::class)
+private object VideoThumbnailCache {
+    private val cache = object : LruCache<String, Bitmap>(48) {}
+
+    fun get(key: String): Bitmap? = synchronized(cache) { cache.get(key) }
+
+    fun put(key: String, bmp: Bitmap) {
+        synchronized(cache) { cache.put(key, bmp) }
+    }
+}
+
+private suspend fun loadVideoThumbnailBitmap(
+    context: Context,
+    item: ViewerPayloadItem
+): Bitmap? = withContext(Dispatchers.IO) {
+    val key = item.localPath?.takeIf { it.isNotBlank() } ?: item.contentUri?.takeIf { it.isNotBlank() } ?: return@withContext null
+    VideoThumbnailCache.get(key)?.let { return@withContext it }
+
+    val bmp = runCatching {
+        if (!item.localPath.isNullOrBlank()) {
+            val file = File(item.localPath)
+            if (file.exists()) {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                    ThumbnailUtils.createVideoThumbnail(file, Size(240, 136), null)
+                } else {
+                    @Suppress("DEPRECATION")
+                    ThumbnailUtils.createVideoThumbnail(file.absolutePath, android.provider.MediaStore.Images.Thumbnails.MINI_KIND)
+                }
+            } else {
+                null
+            }
+        } else if (!item.contentUri.isNullOrBlank() && !item.contentUri.startsWith("http", ignoreCase = true)) {
+            val retriever = MediaMetadataRetriever()
+            try {
+                retriever.setDataSource(context, Uri.parse(item.contentUri))
+                retriever.getFrameAtTime(1_000_000L, MediaMetadataRetriever.OPTION_CLOSEST_SYNC)
+                    ?: retriever.frameAtTime
+            } finally {
+                runCatching { retriever.release() }
+            }
+        } else {
+            null
+        }
+    }.getOrNull()
+
+    if (bmp != null) {
+        VideoThumbnailCache.put(key, bmp)
+    }
+    bmp
+}
+
 @Composable
 fun VideoPlaylistBottomSheet(
     items: List<ViewerPayloadItem>,
@@ -1451,51 +1897,116 @@ fun VideoPlaylistBottomSheet(
     onSelectVideo: (Int) -> Unit,
     onDismiss: () -> Unit
 ) {
-    val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
-    ModalBottomSheet(
-        onDismissRequest = onDismiss,
-        sheetState = sheetState,
-        containerColor = ObsidianColors.ElevatedCard,
-        contentColor = ObsidianColors.PureWhite
+    BackHandler(onBack = onDismiss)
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+    val dragOffsetX = remember { Animatable(0f) }
+    val density = LocalDensity.current
+    val dismissThresholdPx = with(density) { 96.dp.toPx() }
+    val drawerShape = RoundedCornerShape(topStart = 16.dp, bottomStart = 16.dp)
+
+    Box(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(ObsidianColors.Scrim.copy(alpha = 0.25f))
+            .clickable(onClick = onDismiss)
     ) {
         Column(
             modifier = Modifier
-                .fillMaxWidth()
-                .padding(horizontal = 16.dp)
-                .padding(bottom = 24.dp),
-            verticalArrangement = Arrangement.spacedBy(10.dp)
+                .align(Alignment.CenterEnd)
+                .fillMaxHeight()
+                .fillMaxWidth(0.30f)
+                .offset { IntOffset(dragOffsetX.value.roundToInt(), 0) }
+                .clip(drawerShape)
+                .background(ObsidianColors.ElevatedCard.copy(alpha = 0.72f), drawerShape)
+                .border(1.dp, ObsidianColors.HairlineBorder, drawerShape)
+                .clickable(enabled = false) {}
+                .pointerInput(Unit) {
+                    detectHorizontalDragGestures(
+                        onHorizontalDrag = { _, dragAmount ->
+                            val next = (dragOffsetX.value + dragAmount).coerceAtLeast(0f)
+                            scope.launch { dragOffsetX.snapTo(next) }
+                        },
+                        onDragEnd = {
+                            scope.launch {
+                                if (dragOffsetX.value > dismissThresholdPx) {
+                                    onDismiss()
+                                } else {
+                                    dragOffsetX.animateTo(0f, spring())
+                                }
+                            }
+                        },
+                        onDragCancel = {
+                            scope.launch { dragOffsetX.animateTo(0f, spring()) }
+                        }
+                    )
+                }
+                .windowInsetsPadding(
+                    WindowInsets.safeDrawing.only(
+                        WindowInsetsSides.Top + WindowInsetsSides.Bottom + WindowInsetsSides.End
+                    )
+                )
+                .padding(horizontal = 8.dp, vertical = 10.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp)
         ) {
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                Text("DIRECTORY VIDEOS", style = NeoPopTypography.HeadlineMedium)
-                Text(
-                    "${items.size} VIDEOS",
-                    style = NeoPopTypography.LabelUppercase.copy(
-                        fontSize = 10.sp,
-                        color = ObsidianColors.ElectricMint
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = "PLAYLIST",
+                        style = NeoPopTypography.HeadlineMedium.copy(fontSize = 12.sp),
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
                     )
-                )
+                    Text(
+                        text = "${items.size} VIDEOS",
+                        style = NeoPopTypography.LabelUppercase.copy(
+                            fontSize = 9.sp,
+                            color = ObsidianColors.ElectricMint
+                        )
+                    )
+                }
+                IconButton(
+                    onClick = onDismiss,
+                    modifier = Modifier.size(26.dp)
+                ) {
+                    Icon(
+                        imageVector = Icons.Default.Close,
+                        contentDescription = "Close",
+                        tint = ObsidianColors.MutedText,
+                        modifier = Modifier.size(16.dp)
+                    )
+                }
             }
+
+            HorizontalDivider(color = ObsidianColors.HairlineBorder, thickness = 1.dp)
 
             LazyColumn(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .heightIn(max = 360.dp),
+                    .weight(1f),
                 verticalArrangement = Arrangement.spacedBy(6.dp)
             ) {
                 itemsIndexed(items) { idx, item ->
                     val isCurrent = idx == currentIndex
-                    val rowShape = RoundedCornerShape(10.dp)
+                    val rowShape = RoundedCornerShape(8.dp)
+                    val thumbKey = item.localPath ?: item.contentUri ?: item.displayName
+                    val thumbBitmap by produceState<Bitmap?>(
+                        initialValue = VideoThumbnailCache.get(thumbKey),
+                        key1 = thumbKey
+                    ) {
+                        value = loadVideoThumbnailBitmap(context, item)
+                    }
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
                             .clip(rowShape)
                             .background(
-                                if (isCurrent) ObsidianColors.ElectricMint.copy(alpha = 0.14f)
-                                else ObsidianColors.SubtleSurface,
+                                if (isCurrent) ObsidianColors.ElectricMint.copy(alpha = 0.16f)
+                                else ObsidianColors.SubtleSurface.copy(alpha = 0.65f),
                                 rowShape
                             )
                             .border(
@@ -1507,33 +2018,63 @@ fun VideoPlaylistBottomSheet(
                                 onSelectVideo(idx)
                                 onDismiss()
                             }
-                            .padding(horizontal = 12.dp, vertical = 10.dp),
+                            .padding(horizontal = 6.dp, vertical = 6.dp),
                         verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(10.dp)
+                        horizontalArrangement = Arrangement.spacedBy(7.dp)
                     ) {
-                        Text(
-                            text = "${idx + 1}",
-                            style = NeoPopTypography.MetricSmall.copy(
-                                color = if (isCurrent) ObsidianColors.ElectricMint else ObsidianColors.MutedText
-                            ),
-                            modifier = Modifier.width(22.dp)
-                        )
-                        Icon(
-                            Icons.Default.Movie,
-                            contentDescription = null,
-                            tint = if (isCurrent) ObsidianColors.ElectricMint else ObsidianColors.CellularCyan,
-                            modifier = Modifier.size(18.dp)
-                        )
-                        Text(
-                            text = item.displayName.substringBeforeLast('.'),
-                            style = NeoPopTypography.TitleMedium.copy(
-                                fontSize = 13.sp,
-                                color = if (isCurrent) ObsidianColors.ElectricMint else ObsidianColors.PureWhite
-                            ),
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                            modifier = Modifier.weight(1f)
-                        )
+                        Box(
+                            modifier = Modifier
+                                .width(34.dp)
+                                .height(24.dp)
+                                .clip(RoundedCornerShape(5.dp))
+                                .background(ObsidianColors.Background)
+                                .border(
+                                    1.dp,
+                                    if (isCurrent) ObsidianColors.ElectricMint.copy(alpha = 0.7f)
+                                    else ObsidianColors.HairlineBorder,
+                                    RoundedCornerShape(5.dp)
+                                ),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            if (thumbBitmap != null) {
+                                Image(
+                                    bitmap = thumbBitmap!!.asImageBitmap(),
+                                    contentDescription = item.displayName,
+                                    contentScale = ContentScale.Crop,
+                                    modifier = Modifier.fillMaxSize()
+                                )
+                            } else {
+                                Icon(
+                                    imageVector = Icons.Default.Movie,
+                                    contentDescription = null,
+                                    tint = if (isCurrent) ObsidianColors.ElectricMint else ObsidianColors.CellularCyan,
+                                    modifier = Modifier.size(14.dp)
+                                )
+                            }
+                        }
+                        Column(
+                            modifier = Modifier.weight(1f),
+                            verticalArrangement = Arrangement.spacedBy(2.dp)
+                        ) {
+                            Text(
+                                text = item.displayName.substringBeforeLast('.'),
+                                style = NeoPopTypography.TitleMedium.copy(
+                                    fontSize = 11.sp,
+                                    lineHeight = 13.sp,
+                                    color = if (isCurrent) ObsidianColors.ElectricMint else ObsidianColors.PureWhite
+                                ),
+                                softWrap = true,
+                                maxLines = 4,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                            Text(
+                                text = "#${idx + 1}",
+                                style = NeoPopTypography.MetricSmall.copy(
+                                    fontSize = 9.sp,
+                                    color = if (isCurrent) ObsidianColors.ElectricMint else ObsidianColors.MutedText
+                                )
+                            )
+                        }
                     }
                 }
             }

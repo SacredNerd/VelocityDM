@@ -84,7 +84,8 @@ data class TreeNode(
     val rootKind: TreeRootKind,
     val isLastSibling: Boolean = false,
     val ancestorHasNextSibling: List<Boolean> = emptyList(),
-    val isInActiveBranch: Boolean = false
+    val isInActiveBranch: Boolean = false,
+    val requiresPermission: Boolean = false
 ) {
     val isSelectable: Boolean
         get() = location !is FileNodeLocation.VirtualRoot &&

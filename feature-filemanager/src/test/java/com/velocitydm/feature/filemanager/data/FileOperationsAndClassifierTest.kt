@@ -330,4 +330,103 @@ class FileOperationsAndClassifierTest {
         assertEquals("Secrets", FileOperationsRepository.computeHiddenToggleName("..Secrets"))
         assertTrue(runCatching { FileOperationsRepository.computeHiddenToggleName("...") }.isFailure)
     }
+
+    @Test
+    fun treeHierarchyUtils_sortNodesKeepsPermissionGatePinnedFirstInAllModes() {
+        val gate = TreeNode(
+            id = "perm_gate:velocity",
+            parentId = null,
+            name = "Grant Folder Access (Download/Velocity)",
+            depth = 0,
+            isDirectory = false,
+            isExpandable = false,
+            sizeBytes = -1L,
+            lastModifiedMillis = 0L,
+            location = FileNodeLocation.PermissionGate(TreeRootKind.VELOCITY_DOWNLOADS),
+            rootKind = TreeRootKind.VELOCITY_DOWNLOADS
+        )
+        val folderA = TreeNode(
+            id = "dirA",
+            parentId = null,
+            name = "Apps",
+            depth = 0,
+            isDirectory = true,
+            isExpandable = true,
+            sizeBytes = 0L,
+            lastModifiedMillis = 1000L,
+            location = FileNodeLocation.LocalFile("/tmp/Apps"),
+            rootKind = TreeRootKind.VELOCITY_DOWNLOADS
+        )
+        val fileZ = TreeNode(
+            id = "fileZ",
+            parentId = null,
+            name = "zeta.zip",
+            depth = 0,
+            isDirectory = false,
+            isExpandable = false,
+            sizeBytes = 9999L,
+            lastModifiedMillis = 5000L,
+            location = FileNodeLocation.LocalFile("/tmp/zeta.zip"),
+            rootKind = TreeRootKind.VELOCITY_DOWNLOADS
+        )
+
+        for (mode in FileSortMode.entries) {
+            for (asc in listOf(true, false)) {
+                val sorted = TreeHierarchyUtils.sortNodes(listOf(fileZ, folderA, gate), mode, asc)
+                assertEquals(
+                    "Expected PermissionGate first for mode=$mode asc=$asc",
+                    "perm_gate:velocity",
+                    sorted.first().id
+                )
+            }
+        }
+    }
+
+    @Test
+    fun fileTypeClassifier_resolveExternalViewerTypeHandlesSupportedAndRejectsApk() {
+        assertEquals(
+            com.velocitydm.feature.filemanager.model.ViewerType.VIDEO,
+            FileTypeClassifier.resolveExternalViewerType("movie.mkv", "application/octet-stream")
+        )
+        assertEquals(
+            com.velocitydm.feature.filemanager.model.ViewerType.AUDIO,
+            FileTypeClassifier.resolveExternalViewerType("track", "audio/flac")
+        )
+        assertEquals(
+            com.velocitydm.feature.filemanager.model.ViewerType.IMAGE,
+            FileTypeClassifier.resolveExternalViewerType("photo", "image/webp")
+        )
+        assertEquals(
+            com.velocitydm.feature.filemanager.model.ViewerType.PDF,
+            FileTypeClassifier.resolveExternalViewerType("document", "application/pdf")
+        )
+        assertEquals(
+            com.velocitydm.feature.filemanager.model.ViewerType.TEXT,
+            FileTypeClassifier.resolveExternalViewerType("config.json", null)
+        )
+        assertEquals(
+            com.velocitydm.feature.filemanager.model.ViewerType.TEXT,
+            FileTypeClassifier.resolveExternalViewerType("subs.srt", "application/x-subrip")
+        )
+        assertEquals(
+            com.velocitydm.feature.filemanager.model.ViewerType.SQLITE,
+            FileTypeClassifier.resolveExternalViewerType("cache.sqlite", "application/octet-stream")
+        )
+        assertEquals(
+            com.velocitydm.feature.filemanager.model.ViewerType.FONT,
+            FileTypeClassifier.resolveExternalViewerType("inter.ttf", "font/ttf")
+        )
+        assertEquals(
+            com.velocitydm.feature.filemanager.model.ViewerType.TEXT,
+            FileTypeClassifier.resolveExternalViewerType("README", "application/octet-stream") { true }
+        )
+        assertEquals(
+            null,
+            FileTypeClassifier.resolveExternalViewerType("app.apk", "application/vnd.android.package-archive")
+        )
+        assertEquals(
+            null,
+            FileTypeClassifier.resolveExternalViewerType("payload.bin", "application/octet-stream") { false }
+        )
+    }
 }

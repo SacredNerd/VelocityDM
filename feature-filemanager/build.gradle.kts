@@ -9,7 +9,7 @@ plugins {
 
 android {
     namespace = "com.velocitydm.feature.filemanager"
-    compileSdk = 34
+    compileSdk = 36
 
     defaultConfig {
         minSdk = 26

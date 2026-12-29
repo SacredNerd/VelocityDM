@@ -298,8 +298,17 @@ internal class MkvClusterSeekMap(
 
     constructor(file: File, durationUs: Long) : this(LocalFileByteReader(file), durationUs)
 
+    private data class ClusterProbeEntry(
+        val clusterTick: Long,
+        val offset: Long,
+        val keyframeTick: Long?
+    )
+
     private val fileLength: Long = reader.length
     private val clusterCache = TreeMap<Long, Long>()
+    private val keyframeClusterCache = TreeMap<Long, Long>() // keyframeTick -> clusterOffset
+    @Volatile
+    private var observedVideoBlocksInFile = false
 
     private val firstClusterOffset: Long by lazy {
         val maxScan = minOf(fileLength, reader.initialScanLimit)
@@ -308,10 +317,14 @@ internal class MkvClusterSeekMap(
         while (offset < maxScan) {
             val end = minOf(maxScan, offset + chunk + 64L)
             val found = scanClusters(offset, end, stopAtFirst = true)
-            if (found.isNotEmpty()) return@lazy found.first().second
+            if (found.isNotEmpty()) return@lazy found.first().offset
             offset += chunk
         }
         0L
+    }
+
+    private val videoTrackNumbers: Set<Long> by lazy {
+        parseVideoTrackNumbers()
     }
 
     private val usPerTick: Double by lazy {
@@ -322,7 +335,7 @@ internal class MkvClusterSeekMap(
             val widerStart = (fileLength - reader.maxFallbackScanBytes).coerceAtLeast(firstClusterOffset)
             tailClusters = scanClusters(widerStart, tailStart + 64L, stopAtFirst = false)
         }
-        val lastRaw = tailClusters.lastOrNull()?.first ?: return@lazy 1_000.0
+        val lastRaw = tailClusters.lastOrNull()?.clusterTick ?: return@lazy 1_000.0
         if (lastRaw <= 0L) return@lazy 1_000.0
         val defaultEndUs = lastRaw * 1_000.0
         if (kotlin.math.abs(defaultEndUs - durationUs) / durationUs.toDouble() <= 0.35) {
@@ -346,25 +359,36 @@ internal class MkvClusterSeekMap(
             return SeekMap.SeekPoints(SeekPoint(0L, firstClusterOffset))
         }
 
+        // Ensure track header is inspected before probing clusters
+        val _tracks = videoTrackNumbers
         val targetTick = (clampedUs.toDouble() / usPerTick).toLong().coerceAtLeast(0L)
 
-        val floor = clusterCache.floorEntry(targetTick)
-        val ceil = clusterCache.ceilingEntry(targetTick)
-        if (floor != null && (targetTick - floor.key) * usPerTick <= 3_000_000.0) {
-            val ptUs = (floor.key * usPerTick).toLong().coerceIn(0L, durationUs)
-            return SeekMap.SeekPoints(SeekPoint(ptUs, floor.value))
+        val kfFloor = keyframeClusterCache.floorEntry(targetTick)
+        val kfCeil = keyframeClusterCache.ceilingEntry(targetTick)
+        if (kfFloor != null && (targetTick - kfFloor.key) * usPerTick <= 3_000_000.0) {
+            val ptUs = (kfFloor.key * usPerTick).toLong().coerceIn(0L, durationUs)
+            return SeekMap.SeekPoints(SeekPoint(ptUs, kfFloor.value))
         }
 
-        var lowOffset = floor?.value ?: firstClusterOffset
-        var highOffset = ceil?.value ?: fileLength
-        var bestTick = floor?.key ?: 0L
-        var bestOffset = floor?.value ?: firstClusterOffset
-        var fallbackTick = ceil?.key ?: bestTick
-        var fallbackOffset = ceil?.value ?: bestOffset
-        var fallbackDiffUs = if (ceil != null) kotlin.math.abs(ceil.key * usPerTick - clampedUs) else Double.MAX_VALUE
+        val rawFloor = clusterCache.floorEntry(targetTick)
+        val rawCeil = clusterCache.ceilingEntry(targetTick)
+        if (!observedVideoBlocksInFile && rawFloor != null && (targetTick - rawFloor.key) * usPerTick <= 3_000_000.0) {
+            val ptUs = (rawFloor.key * usPerTick).toLong().coerceIn(0L, durationUs)
+            return SeekMap.SeekPoints(SeekPoint(ptUs, rawFloor.value))
+        }
 
-        val lowUs = (bestTick * usPerTick)
-        val highUs = if (ceil != null) (ceil.key * usPerTick) else durationUs.toDouble()
+        var lowOffset = rawFloor?.value ?: kfFloor?.value ?: firstClusterOffset
+        var highOffset = rawCeil?.value ?: kfCeil?.value ?: fileLength
+        var bestRawTick = rawFloor?.key ?: 0L
+        var bestRawOffset = rawFloor?.value ?: firstClusterOffset
+        var bestKfTick: Long? = kfFloor?.key
+        var bestKfOffset: Long? = kfFloor?.value
+        var fallbackTick = rawCeil?.key ?: bestRawTick
+        var fallbackOffset = rawCeil?.value ?: bestRawOffset
+        var fallbackDiffUs = if (rawCeil != null) kotlin.math.abs(rawCeil.key * usPerTick - clampedUs) else Double.MAX_VALUE
+
+        val lowUs = (bestRawTick * usPerTick)
+        val highUs = if (rawCeil != null) (rawCeil.key * usPerTick) else durationUs.toDouble()
         val spanUs = (highUs - lowUs).coerceAtLeast(1.0)
         val frac = ((clampedUs - lowUs) / spanUs).coerceIn(0.0, 1.0)
         var probeOffset = lowOffset + (frac * (highOffset - lowOffset)).toLong()
@@ -387,38 +411,68 @@ internal class MkvClusterSeekMap(
             }
             if (found.isEmpty()) break
 
-            for ((t, o) in found) {
-                val d = kotlin.math.abs(t * usPerTick - clampedUs)
+            for (entry in found) {
+                val effTick = entry.keyframeTick ?: entry.clusterTick
+                val d = kotlin.math.abs(effTick * usPerTick - clampedUs)
                 if (d < fallbackDiffUs) {
                     fallbackDiffUs = d
-                    fallbackTick = t
-                    fallbackOffset = o
+                    fallbackTick = effTick
+                    fallbackOffset = entry.offset
                 }
             }
 
-            val below = found.lastOrNull { it.first <= targetTick }
-            val above = found.firstOrNull { it.first > targetTick }
-            if (below != null) {
-                bestTick = below.first
-                bestOffset = below.second
-                lowOffset = below.second + 4L
+            val belowRaw = found.lastOrNull { it.clusterTick <= targetTick }
+            val aboveRaw = found.firstOrNull { it.clusterTick > targetTick }
+            val belowKf = found.lastOrNull { it.keyframeTick != null && it.keyframeTick <= targetTick }
+            if (belowKf != null) {
+                bestKfTick = belowKf.keyframeTick
+                bestKfOffset = belowKf.offset
             }
-            if (above != null) {
-                highOffset = minOf(highOffset, above.second)
+            if (belowRaw != null) {
+                bestRawTick = belowRaw.clusterTick
+                bestRawOffset = belowRaw.offset
+                lowOffset = belowRaw.offset + 4L
             }
-            val diffUs = kotlin.math.abs(clampedUs - bestTick * usPerTick)
-            if (below != null && diffUs <= 3_000_000.0) break
+            if (aboveRaw != null) {
+                highOffset = minOf(highOffset, aboveRaw.offset)
+            }
+            if (belowKf != null && kotlin.math.abs(clampedUs - belowKf.keyframeTick!! * usPerTick) <= 3_000_000.0) {
+                break
+            }
+            if (!observedVideoBlocksInFile && belowRaw != null && kotlin.math.abs(clampedUs - belowRaw.clusterTick * usPerTick) <= 3_000_000.0) {
+                break
+            }
             if (lowOffset >= highOffset) break
             probeOffset = lowOffset + (highOffset - lowOffset) / 2L
         }
 
-        val chosenTick = if (bestTick > 0L || clampedUs < 5_000_000L) bestTick else fallbackTick
-        val chosenOffset = if (bestTick > 0L || clampedUs < 5_000_000L) bestOffset else fallbackOffset
+        // If we observed video blocks in this MKV and haven't hit a keyframe cluster near target yet, scan backward briefly from bestRawOffset
+        if (observedVideoBlocksInFile && (bestKfTick == null || kotlin.math.abs(targetTick - bestKfTick) * usPerTick > 5_000_000.0) && bestRawOffset > firstClusterOffset) {
+            scanBackwardChunked(
+                end = minOf(fileLength, bestRawOffset + 64L),
+                floor = maxOf(firstClusterOffset, bestRawOffset - reader.maxFallbackScanBytes),
+                requireKeyframe = true
+            )
+            keyframeClusterCache.floorEntry(targetTick)?.let { entry ->
+                bestKfTick = entry.key
+                bestKfOffset = entry.value
+            }
+        }
+
+        val chosenTick: Long
+        val chosenOffset: Long
+        if (bestKfTick != null && bestKfOffset != null && (!observedVideoBlocksInFile || kotlin.math.abs(targetTick - bestKfTick) <= kotlin.math.abs(targetTick - bestRawTick) + (5_000_000.0 / usPerTick).toLong())) {
+            chosenTick = bestKfTick
+            chosenOffset = bestKfOffset
+        } else {
+            chosenTick = if (bestRawTick > 0L || clampedUs < 5_000_000L) bestRawTick else fallbackTick
+            chosenOffset = if (bestRawTick > 0L || clampedUs < 5_000_000L) bestRawOffset else fallbackOffset
+        }
         val finalTimeUs = (chosenTick * usPerTick).toLong().coerceIn(0L, durationUs)
         return SeekMap.SeekPoints(SeekPoint(finalTimeUs, chosenOffset))
     }
 
-    private fun scanForwardChunked(start: Long, limit: Long): List<Pair<Long, Long>> {
+    private fun scanForwardChunked(start: Long, limit: Long): List<ClusterProbeEntry> {
         var pos = start.coerceAtLeast(firstClusterOffset)
         val chunk = reader.scanChunkBytes
         while (pos < limit) {
@@ -430,19 +484,21 @@ internal class MkvClusterSeekMap(
         return emptyList()
     }
 
-    private fun scanBackwardChunked(end: Long, floor: Long): List<Pair<Long, Long>> {
+    private fun scanBackwardChunked(end: Long, floor: Long, requireKeyframe: Boolean = false): List<ClusterProbeEntry> {
         var pos = end
         val chunk = reader.scanChunkBytes
         while (pos > floor) {
             val start = maxOf(floor, pos - chunk - 64L)
             val hits = scanClusters(start, pos, stopAtFirst = false)
-            if (hits.isNotEmpty()) return hits
+            if (hits.isNotEmpty() && (!requireKeyframe || hits.any { it.keyframeTick != null })) {
+                return hits
+            }
             pos -= chunk
         }
         return emptyList()
     }
 
-    private fun scanClusters(start: Long, end: Long, stopAtFirst: Boolean): List<Pair<Long, Long>> {
+    private fun scanClusters(start: Long, end: Long, stopAtFirst: Boolean): List<ClusterProbeEntry> {
         if (end <= start) return emptyList()
         val len = minOf(end - start, 8L * 1024L * 1024L).toInt()
         if (len < 16) return emptyList()
@@ -450,7 +506,7 @@ internal class MkvClusterSeekMap(
         val readTotal = buf.size
         if (readTotal < 16) return emptyList()
 
-        val result = mutableListOf<Pair<Long, Long>>()
+        val result = mutableListOf<ClusterProbeEntry>()
         var i = 0
         while (i <= readTotal - 16) {
             if (buf[i] == 0x1F.toByte() &&
@@ -458,11 +514,19 @@ internal class MkvClusterSeekMap(
                 buf[i + 2] == 0xB6.toByte() &&
                 buf[i + 3] == 0x75.toByte()
             ) {
-                val rawTick = parseClusterTimecode(buf, i + 4, readTotal)
-                if (rawTick != null) {
+                val header = parseClusterHeaderAndKeyframe(buf, i + 4, readTotal)
+                if (header != null) {
+                    val (rawTick, keyframeRelTick, sawVideoBlocks) = header
                     val absOffset = start + i
                     clusterCache[rawTick] = absOffset
-                    result.add(rawTick to absOffset)
+                    if (sawVideoBlocks) {
+                        observedVideoBlocksInFile = true
+                    }
+                    val effectiveKfTick = keyframeRelTick?.let { rel -> (rawTick + rel).coerceAtLeast(0L) }
+                    if (effectiveKfTick != null) {
+                        keyframeClusterCache[effectiveKfTick] = absOffset
+                    }
+                    result.add(ClusterProbeEntry(rawTick, absOffset, effectiveKfTick))
                     if (stopAtFirst) return result
                     i += 12
                     continue
@@ -473,10 +537,86 @@ internal class MkvClusterSeekMap(
         return result
     }
 
-    private fun parseClusterTimecode(buf: ByteArray, sizeOffset: Int, limit: Int): Long? {
-        val (_, clusterSizeLen) = readEbmlDataSize(buf, sizeOffset, limit) ?: return null
+    private data class ClusterScanResult(
+        val timecode: Long,
+        val keyframeRelTick: Long?,
+        val sawVideoBlocks: Boolean
+    )
+
+    private fun parseVideoTrackNumbers(): Set<Long> {
+        val searchLimit = minOf(fileLength, reader.scanChunkBytes)
+        if (searchLimit < 16L) return emptySet()
+        val buf = reader.readRange(0L, searchLimit.toInt())
+        val total = buf.size
+        val tracks = mutableSetOf<Long>()
+        var i = 0
+        while (i <= total - 8) {
+            if (buf[i] == 0x1F.toByte() &&
+                buf[i + 1] == 0x43.toByte() &&
+                buf[i + 2] == 0xB6.toByte() &&
+                buf[i + 3] == 0x75.toByte() &&
+                tracks.isNotEmpty()
+            ) {
+                break
+            }
+            if (buf[i] == 0x16.toByte() &&
+                buf[i + 1] == 0x54.toByte() &&
+                buf[i + 2] == 0xAE.toByte() &&
+                buf[i + 3] == 0x6B.toByte()
+            ) {
+                val (tracksSize, sizeLen) = readEbmlDataSize(buf, i + 4, total) ?: break
+                val startPos = i + 4 + sizeLen
+                val endPos = minOf(total.toLong(), startPos.toLong() + tracksSize.coerceAtLeast(0L)).toInt()
+                var cursor = startPos
+                while (cursor + 2 < endPos) {
+                    val (elemId, idLen) = readEbmlElementId(buf, cursor, endPos) ?: break
+                    val (elemSize, eSizeLen) = readEbmlDataSize(buf, cursor + idLen, endPos) ?: break
+                    val dataPos = cursor + idLen + eSizeLen
+                    val elemEnd = minOf(endPos.toLong(), dataPos.toLong() + elemSize.coerceAtLeast(0L)).toInt()
+                    if (elemId == 0xAEL) {
+                        var trackNum: Long? = null
+                        var trackType: Long? = null
+                        var c2 = dataPos
+                        while (c2 + 2 < elemEnd) {
+                            val (cid, cidLen) = readEbmlElementId(buf, c2, elemEnd) ?: break
+                            val (csize, csizeLen) = readEbmlDataSize(buf, c2 + cidLen, elemEnd) ?: break
+                            val cdata = c2 + cidLen + csizeLen
+                            val cend = minOf(elemEnd.toLong(), cdata.toLong() + csize.coerceAtLeast(0L)).toInt()
+                            if (cid == 0xD7L && csize in 1L..8L && cdata + csize.toInt() <= elemEnd) {
+                                trackNum = readUnsignedInt(buf, cdata, csize.toInt())
+                            } else if (cid == 0x83L && csize in 1L..8L && cdata + csize.toInt() <= elemEnd) {
+                                trackType = readUnsignedInt(buf, cdata, csize.toInt())
+                            }
+                            c2 = maxOf(cend, c2 + 1)
+                        }
+                        if (trackType == 1L && trackNum != null) {
+                            tracks.add(trackNum)
+                        }
+                    }
+                    cursor = maxOf(elemEnd, cursor + 1)
+                }
+                if (tracks.isNotEmpty()) return tracks
+                break
+            }
+            i++
+        }
+        return tracks
+    }
+
+    private fun readUnsignedInt(buf: ByteArray, offset: Int, len: Int): Long {
+        var v = 0L
+        for (k in 0 until len) {
+            v = (v shl 8) or (buf[offset + k].toInt() and 0xFF).toLong()
+        }
+        return v
+    }
+
+    private fun parseClusterHeaderAndKeyframe(buf: ByteArray, sizeOffset: Int, limit: Int): ClusterScanResult? {
+        val (clusterSize, clusterSizeLen) = readEbmlDataSize(buf, sizeOffset, limit) ?: return null
         var cursor = sizeOffset + clusterSizeLen
         val childLimit = minOf(limit, cursor + 64)
+        var timecode: Long? = null
+        var afterTimecodePos = cursor
 
         for (childIdx in 0 until 6) {
             if (cursor + 2 >= childLimit) return null
@@ -487,11 +627,9 @@ internal class MkvClusterSeekMap(
 
             if (elemId == 0xE7L) {
                 if (elemSize !in 1L..8L || dataPos + elemSize.toInt() > limit) return null
-                var timecode = 0L
-                for (b in 0 until elemSize.toInt()) {
-                    timecode = (timecode shl 8) or (buf[dataPos + b].toInt() and 0xFF).toLong()
-                }
-                return timecode
+                timecode = readUnsignedInt(buf, dataPos, elemSize.toInt())
+                afterTimecodePos = dataPos + elemSize.toInt()
+                break
             }
 
             // Skip known optional Cluster header elements preceding Timecode
@@ -505,7 +643,90 @@ internal class MkvClusterSeekMap(
             }
             cursor = dataPos + elemSize.toInt()
         }
-        return null
+
+        val tc = timecode ?: return null
+        val knownVideoTracks = videoTrackNumbers
+        val clusterEndLimit = if (clusterSize > 0L) {
+            minOf(limit.toLong(), (sizeOffset + clusterSizeLen).toLong() + clusterSize).toInt()
+        } else {
+            limit
+        }
+        val blockInspectLimit = minOf(clusterEndLimit, afterTimecodePos + 128 * 1024)
+        var bc = afterTimecodePos
+        var sawVideoBlocks = false
+        var inspectedBlocks = 0
+
+        while (bc + 3 < blockInspectLimit && inspectedBlocks < 48) {
+            val (elemId, idLen) = readEbmlElementId(buf, bc, blockInspectLimit) ?: break
+            if (elemId == 0x1F43B675L) break
+            val sizePos = bc + idLen
+            val (elemSize, sizeLen) = readEbmlDataSize(buf, sizePos, blockInspectLimit) ?: break
+            if (elemSize < 0L) break
+            val dataPos = sizePos + sizeLen
+            val nextPos = minOf(blockInspectLimit.toLong(), dataPos.toLong() + elemSize).toInt()
+
+            if (elemId == 0xA3L && dataPos + 4 <= blockInspectLimit) {
+                // SimpleBlock
+                val (trackNum, trackLen) = readEbmlDataSize(buf, dataPos, blockInspectLimit) ?: break
+                val hdrPos = dataPos + trackLen
+                if (hdrPos + 3 <= blockInspectLimit) {
+                    val relTick = (((buf[hdrPos].toInt() and 0xFF) shl 8) or (buf[hdrPos + 1].toInt() and 0xFF)).toShort().toLong()
+                    val flags = buf[hdrPos + 2].toInt() and 0xFF
+                    val isVideoTrack = if (knownVideoTracks.isNotEmpty()) {
+                        trackNum in knownVideoTracks
+                    } else {
+                        trackNum == 1L && (flags and 0x80 == 0 || elemSize > 1200L)
+                    }
+                    if (isVideoTrack) {
+                        sawVideoBlocks = true
+                        if ((flags and 0x80) != 0) {
+                            return ClusterScanResult(tc, relTick.coerceAtLeast(0L), true)
+                        }
+                    }
+                }
+                inspectedBlocks++
+            } else if (elemId == 0xA0L && nextPos <= blockInspectLimit) {
+                // BlockGroup: keyframe if video Block has no ReferenceBlock (0xFB)
+                var bgPos = dataPos
+                var bgVideoRelTick: Long? = null
+                var hasReferenceBlock = false
+                while (bgPos + 2 < nextPos) {
+                    val (gid, gidLen) = readEbmlElementId(buf, bgPos, nextPos) ?: break
+                    val (gsize, gsizeLen) = readEbmlDataSize(buf, bgPos + gidLen, nextPos) ?: break
+                    val gdata = bgPos + gidLen + gsizeLen
+                    val gend = minOf(nextPos.toLong(), gdata.toLong() + gsize.coerceAtLeast(0L)).toInt()
+                    if (gid == 0xA1L && gdata + 4 <= gend) {
+                        val (trackNum, trackLen) = readEbmlDataSize(buf, gdata, gend) ?: break
+                        val hdrPos = gdata + trackLen
+                        if (hdrPos + 3 <= gend) {
+                            val relTick = (((buf[hdrPos].toInt() and 0xFF) shl 8) or (buf[hdrPos + 1].toInt() and 0xFF)).toShort().toLong()
+                            val isVideoTrack = if (knownVideoTracks.isNotEmpty()) {
+                                trackNum in knownVideoTracks
+                            } else {
+                                trackNum == 1L && gsize > 1200L
+                            }
+                            if (isVideoTrack) {
+                                sawVideoBlocks = true
+                                bgVideoRelTick = relTick.coerceAtLeast(0L)
+                            }
+                        }
+                    } else if (gid == 0xFBL) {
+                        hasReferenceBlock = true
+                    }
+                    bgPos = maxOf(gend, bgPos + 1)
+                }
+                if (bgVideoRelTick != null && !hasReferenceBlock) {
+                    return ClusterScanResult(tc, bgVideoRelTick, true)
+                }
+                inspectedBlocks++
+            }
+
+            if (nextPos <= bc) break
+            if (dataPos.toLong() + elemSize > limit) break
+            bc = nextPos
+        }
+
+        return ClusterScanResult(tc, null, sawVideoBlocks)
     }
 
     private fun readEbmlElementId(buf: ByteArray, offset: Int, limit: Int): Pair<Long, Int>? {

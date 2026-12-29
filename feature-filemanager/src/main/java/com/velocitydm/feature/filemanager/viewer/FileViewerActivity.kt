@@ -1,19 +1,36 @@
 package com.velocitydm.feature.filemanager.viewer
 
 import android.app.Activity
+import android.app.PendingIntent
+import android.app.PictureInPictureParams
+import android.app.RemoteAction
+import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.ContextWrapper
 import android.content.Intent
+import android.content.IntentFilter
+import android.content.res.Configuration
+import android.graphics.drawable.Icon
 import android.net.Uri
+import android.os.Build
 import android.os.Bundle
 import android.provider.MediaStore
+import android.provider.OpenableColumns
+import android.util.Rational
+import android.webkit.MimeTypeMap
 import android.widget.Toast
+import androidx.annotation.RequiresApi
+import kotlin.math.roundToInt
 import androidx.activity.ComponentActivity
+import androidx.activity.SystemBarStyle
 import androidx.activity.compose.setContent
+import androidx.activity.enableEdgeToEdge
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
+import androidx.compose.animation.slideInHorizontally
+import androidx.compose.animation.slideOutHorizontally
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.Arrangement
@@ -21,13 +38,21 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.WindowInsetsSides
+import androidx.compose.foundation.layout.displayCutout
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.navigationBars
+import androidx.compose.foundation.layout.only
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.layout.statusBarsPadding
+import androidx.compose.foundation.layout.statusBars
+import androidx.compose.foundation.layout.union
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
@@ -47,6 +72,7 @@ import androidx.compose.material.icons.filled.ScreenRotation
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.Scaffold
@@ -68,6 +94,8 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.input.pointer.PointerEventPass
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -106,6 +134,22 @@ class FileViewerActivity : ComponentActivity() {
 
     private var tempFilesToCleanup: List<File> = emptyList()
     private val launchPayloadState = mutableStateOf<ViewerLaunchState?>(null)
+    private val isInPipModeState = mutableStateOf(false)
+    private var isVideoPlayingForPip: Boolean = false
+    private var videoAspectForPip: Float = 16f / 9f
+    private var activeVideoTrackBridge: VideoTrackBridge? = null
+    private var pipReceiverRegistered = false
+
+    private val pipActionReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context?, intent: Intent?) {
+            val bridge = activeVideoTrackBridge ?: return
+            when (intent?.action) {
+                ACTION_PIP_REWIND -> bridge.seekByMs?.invoke(-10_000)
+                ACTION_PIP_PLAY_PAUSE -> bridge.togglePlayPause?.invoke()
+                ACTION_PIP_FORWARD -> bridge.seekByMs?.invoke(10_000)
+            }
+        }
+    }
 
     private data class ViewerLaunchState(
         val primaryItem: ViewerPayloadItem,
@@ -115,14 +159,31 @@ class FileViewerActivity : ComponentActivity() {
     )
 
     override fun onCreate(savedInstanceState: Bundle?) {
+        enableEdgeToEdge(
+            statusBarStyle = SystemBarStyle.dark(android.graphics.Color.TRANSPARENT),
+            navigationBarStyle = SystemBarStyle.dark(android.graphics.Color.TRANSPARENT)
+        )
         super.onCreate(savedInstanceState)
         if (!applyViewerIntent(intent)) {
             finish()
             return
         }
 
+        val pipFilter = IntentFilter().apply {
+            addAction(ACTION_PIP_REWIND)
+            addAction(ACTION_PIP_PLAY_PAUSE)
+            addAction(ACTION_PIP_FORWARD)
+        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            registerReceiver(pipActionReceiver, pipFilter, Context.RECEIVER_NOT_EXPORTED)
+        } else {
+            registerReceiver(pipActionReceiver, pipFilter)
+        }
+        pipReceiverRegistered = true
+
         setContent {
             val current = launchPayloadState.value
+            val inPip = isInPipModeState.value
             VelocityTheme {
                 if (current != null) {
                     key(current.primaryItem, current.initialViewerType, current.initialIndex) {
@@ -131,6 +192,13 @@ class FileViewerActivity : ComponentActivity() {
                             allItems = current.allItems,
                             initialIndex = current.initialIndex,
                             initialViewerType = current.initialViewerType,
+                            isInPictureInPictureMode = inPip,
+                            onBindVideoTrackBridge = { bridge -> activeVideoTrackBridge = bridge },
+                            onVideoPlaybackStateChanged = { playing, aspect, _ ->
+                                isVideoPlayingForPip = playing
+                                videoAspectForPip = aspect
+                                syncPipParams()
+                            },
                             onBack = { finish() },
                             onOpenWithExternal = { item -> openExternal(item) },
                             onDownloadStream = { item -> downloadStream(item) }
@@ -138,6 +206,80 @@ class FileViewerActivity : ComponentActivity() {
                     }
                 }
             }
+        }
+    }
+
+    @RequiresApi(Build.VERSION_CODES.O)
+    private fun buildPipRemoteAction(
+        iconRes: Int,
+        title: String,
+        action: String,
+        requestCode: Int
+    ): RemoteAction {
+        val intent = Intent(action).setPackage(packageName)
+        val pi = PendingIntent.getBroadcast(
+            this,
+            requestCode,
+            intent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+        return RemoteAction(Icon.createWithResource(this, iconRes), title, title, pi)
+    }
+
+    @RequiresApi(Build.VERSION_CODES.O)
+    private fun buildPipParams(autoEnter: Boolean): PictureInPictureParams {
+        val clampedAspect = videoAspectForPip.coerceIn(1f / 2.39f, 2.39f)
+        val ratio = Rational((clampedAspect * 1000f).roundToInt().coerceAtLeast(1), 1000)
+        val playPauseRes = if (isVideoPlayingForPip) android.R.drawable.ic_media_pause else android.R.drawable.ic_media_play
+        val playPauseLabel = if (isVideoPlayingForPip) "Pause" else "Play"
+        val actions = listOf(
+            buildPipRemoteAction(android.R.drawable.ic_media_rew, "Rewind 10s", ACTION_PIP_REWIND, 201),
+            buildPipRemoteAction(playPauseRes, playPauseLabel, ACTION_PIP_PLAY_PAUSE, 202),
+            buildPipRemoteAction(android.R.drawable.ic_media_ff, "Forward 10s", ACTION_PIP_FORWARD, 203)
+        )
+        val builder = PictureInPictureParams.Builder()
+            .setAspectRatio(ratio)
+            .setActions(actions)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            builder.setAutoEnterEnabled(autoEnter)
+            builder.setSeamlessResizeEnabled(true)
+        }
+        return builder.build()
+    }
+
+    private fun syncPipParams() {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return
+        val shouldAutoEnter = launchPayloadState.value?.initialViewerType == ViewerType.VIDEO && isVideoPlayingForPip
+        runCatching { setPictureInPictureParams(buildPipParams(shouldAutoEnter)) }
+    }
+
+    override fun onUserLeaveHint() {
+        super.onUserLeaveHint()
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O &&
+            launchPayloadState.value?.initialViewerType == ViewerType.VIDEO &&
+            isVideoPlayingForPip &&
+            !isInPipModeState.value
+        ) {
+            val curBridge = VideoPlaybackNotificationBridge.state
+            if (curBridge.active) {
+                VideoPlaybackNotificationBridge.updateState(this, curBridge.copy(inPipMode = true))
+            }
+            runCatching { enterPictureInPictureMode(buildPipParams(autoEnter = true)) }
+        }
+    }
+
+    override fun onPictureInPictureModeChanged(
+        isInPictureInPictureMode: Boolean,
+        newConfig: Configuration
+    ) {
+        super.onPictureInPictureModeChanged(isInPictureInPictureMode, newConfig)
+        isInPipModeState.value = isInPictureInPictureMode
+        val curBridge = VideoPlaybackNotificationBridge.state
+        if (curBridge.active) {
+            VideoPlaybackNotificationBridge.updateState(
+                this,
+                curBridge.copy(inPipMode = isInPictureInPictureMode)
+            )
         }
     }
 
@@ -164,6 +306,9 @@ class FileViewerActivity : ComponentActivity() {
         } ?: ViewerType.TEXT
 
         if (primary == null) {
+            if (applyExternalViewIntent(targetIntent)) {
+                return true
+            }
             val activeState = MusicPlaybackController.getInstance(this).state.value
             val fallbackItem = activeState.currentItem ?: return false
             launchPayloadState.value = ViewerLaunchState(
@@ -194,8 +339,105 @@ class FileViewerActivity : ComponentActivity() {
         return true
     }
 
+    private fun applyExternalViewIntent(targetIntent: Intent): Boolean {
+        if (targetIntent.action != Intent.ACTION_VIEW) return false
+        val uri = targetIntent.data
+            ?: targetIntent.clipData?.takeIf { it.itemCount > 0 }?.getItemAt(0)?.uri
+            ?: return false
+        val scheme = uri.scheme?.lowercase() ?: return false
+        if (scheme != "content" && scheme != "file") return false
+
+        val resolvedMime = targetIntent.type
+            ?.takeIf { it.isNotBlank() && it != "*/*" }
+            ?: runCatching { contentResolver.getType(uri) }.getOrNull()
+        val rawName = resolveDisplayNameForExternalUri(uri)
+        val displayName = ensureExtensionForMime(rawName, resolvedMime)
+        val viewerType = FileTypeClassifier.resolveExternalViewerType(
+            fileName = displayName,
+            mimeHint = resolvedMime,
+            isTextualProbe = { probeExternalUriTextual(uri) }
+        )
+        if (viewerType == null) {
+            Toast.makeText(this, "File type not supported in Velocity Viewer", Toast.LENGTH_SHORT).show()
+            return false
+        }
+
+        val payload = buildPayloadFromUri(
+            context = this,
+            uriString = uri.toString(),
+            fileName = displayName,
+            mimeTypeHint = resolvedMime
+        )
+        tempFilesToCleanup.forEach { old -> runCatching { if (old.exists()) old.delete() } }
+        tempFilesToCleanup = emptyList()
+        launchPayloadState.value = ViewerLaunchState(
+            primaryItem = payload,
+            allItems = listOf(payload),
+            initialIndex = 0,
+            initialViewerType = viewerType
+        )
+        return true
+    }
+
+    private fun resolveDisplayNameForExternalUri(uri: Uri): String {
+        if (uri.scheme.equals("content", ignoreCase = true)) {
+            val queried = runCatching {
+                contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { cursor ->
+                    if (cursor.moveToFirst()) {
+                        val col = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+                        if (col >= 0) cursor.getString(col) else null
+                    } else {
+                        null
+                    }
+                }
+            }.getOrNull()
+            if (!queried.isNullOrBlank()) {
+                return queried.substringAfterLast('/').ifBlank { "Shared File" }
+            }
+        }
+        val segment = uri.lastPathSegment
+            ?.let { runCatching { Uri.decode(it) }.getOrDefault(it) }
+            ?.substringAfterLast('/')
+            ?.substringAfterLast(':')
+            ?.takeIf { it.isNotBlank() }
+        return segment ?: "Shared File"
+    }
+
+    private fun ensureExtensionForMime(name: String, mimeType: String?): String {
+        if (FileTypeClassifier.extensionOf(name).isNotEmpty()) return name
+        val cleanMime = mimeType?.substringBefore(';')?.trim()?.lowercase() ?: return name
+        val mappedExt = when (cleanMime) {
+            "application/pdf" -> "pdf"
+            "application/json" -> "json"
+            "application/x-subrip" -> "srt"
+            "text/vtt" -> "vtt"
+            "application/x-sqlite3", "application/vnd.sqlite3" -> "sqlite"
+            "font/ttf", "application/font-ttf", "application/x-font-ttf" -> "ttf"
+            "font/otf", "application/font-otf", "application/x-font-otf" -> "otf"
+            "text/markdown", "text/x-markdown" -> "md"
+            else -> MimeTypeMap.getSingleton().getExtensionFromMimeType(cleanMime)
+        }?.takeIf { it.isNotBlank() } ?: return name
+        return "$name.$mappedExt"
+    }
+
+    private fun probeExternalUriTextual(uri: Uri): Boolean {
+        return runCatching {
+            contentResolver.openInputStream(uri)?.use { stream ->
+                val buf = ByteArray(4096)
+                val read = stream.read(buf)
+                if (read <= 0) true else FileTypeClassifier.looksTextual(buf.copyOf(read))
+            } ?: false
+        }.getOrDefault(false)
+    }
+
     override fun onDestroy() {
         super.onDestroy()
+        if (pipReceiverRegistered) {
+            runCatching { unregisterReceiver(pipActionReceiver) }
+            pipReceiverRegistered = false
+        }
+        activeVideoTrackBridge = null
+        VideoPlaybackNotificationBridge.clear(this)
         if (isFinishing) {
             tempFilesToCleanup.forEach { runCatching { if (it.exists()) it.delete() } }
         }
@@ -246,6 +488,9 @@ class FileViewerActivity : ComponentActivity() {
     }
 
     companion object {
+        private const val ACTION_PIP_REWIND = "com.velocitydm.filemanager.video.PIP_REWIND"
+        private const val ACTION_PIP_PLAY_PAUSE = "com.velocitydm.filemanager.video.PIP_PLAY_PAUSE"
+        private const val ACTION_PIP_FORWARD = "com.velocitydm.filemanager.video.PIP_FORWARD"
         private const val EXTRA_PRIMARY_ITEM = "extra_primary_item"
         private const val EXTRA_SIBLING_ITEMS = "extra_sibling_items"
         private const val EXTRA_INITIAL_INDEX = "extra_initial_index"
@@ -310,10 +555,13 @@ class FileViewerActivity : ComponentActivity() {
             context: Context,
             uriString: String,
             fileName: String,
-            httpHeaders: Map<String, String> = emptyMap()
+            httpHeaders: Map<String, String> = emptyMap(),
+            mimeTypeHint: String? = null
         ): ViewerPayloadItem {
             val localFile = resolveLocalFileForUri(context, uriString)
-            val mime = FileTypeClassifier.guessMimeType(fileName)
+            val mime = mimeTypeHint
+                ?.takeIf { it.isNotBlank() && it != "*/*" && it != "application/octet-stream" }
+                ?: FileTypeClassifier.guessMimeType(fileName)
             return ViewerPayloadItem(
                 displayName = fileName,
                 mimeType = mime,
@@ -396,7 +644,7 @@ private fun FullscreenSystemBarsEffect(isFullscreen: Boolean) {
     val activity = remember(context) { context.findHostActivity() }
     LaunchedEffect(activity, isFullscreen) {
         val window = activity?.window ?: return@LaunchedEffect
-        WindowCompat.setDecorFitsSystemWindows(window, !isFullscreen)
+        WindowCompat.setDecorFitsSystemWindows(window, false)
         val controller = WindowInsetsControllerCompat(window, window.decorView)
         controller.systemBarsBehavior =
             WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
@@ -409,7 +657,7 @@ private fun FullscreenSystemBarsEffect(isFullscreen: Boolean) {
     DisposableEffect(activity) {
         onDispose {
             val window = activity?.window ?: return@onDispose
-            WindowCompat.setDecorFitsSystemWindows(window, true)
+            WindowCompat.setDecorFitsSystemWindows(window, false)
             WindowInsetsControllerCompat(window, window.decorView)
                 .show(WindowInsetsCompat.Type.systemBars())
         }
@@ -428,6 +676,9 @@ private fun FileViewerScreen(
     allItems: List<ViewerPayloadItem>,
     initialIndex: Int,
     initialViewerType: ViewerType,
+    isInPictureInPictureMode: Boolean = false,
+    onBindVideoTrackBridge: (VideoTrackBridge) -> Unit = {},
+    onVideoPlaybackStateChanged: (isPlaying: Boolean, aspectRatio: Float, backgroundPlay: Boolean) -> Unit = { _, _, _ -> },
     onBack: () -> Unit,
     onOpenWithExternal: (ViewerPayloadItem) -> Unit,
     onDownloadStream: (ViewerPayloadItem) -> Unit
@@ -455,8 +706,17 @@ private fun FileViewerScreen(
     var showFetchSubtitlesDialog by remember { mutableStateOf(false) }
     var showOrientationDialog by remember { mutableStateOf(false) }
     val videoTrackBridge = remember { VideoTrackBridge() }
+    LaunchedEffect(videoTrackBridge) {
+        onBindVideoTrackBridge(videoTrackBridge)
+    }
 
     if (isVideo) {
+        val isAnyVideoOverlayOpen = showVideoPlaylistSheet ||
+            videoMenuExpanded ||
+            showAudioTrackDialog ||
+            showSubtitleTrackDialog ||
+            showFetchSubtitlesDialog ||
+            showOrientationDialog
         FullscreenSystemBarsEffect(isFullscreen = true)
         Box(
             modifier = Modifier
@@ -478,12 +738,15 @@ private fun FileViewerScreen(
                 onHideControls = { showVideoControls = false },
                 onOpenWithExternal = { onOpenWithExternal(activeVideo) },
                 trackBridge = videoTrackBridge,
+                isInPictureInPictureMode = isInPictureInPictureMode,
+                isMenuOpen = isAnyVideoOverlayOpen,
+                onPlaybackStateChanged = onVideoPlaybackStateChanged,
                 modifier = Modifier.fillMaxSize()
             )
 
             // Translucent Hero Top Bar matching Velocity Music (no Fix Metadata)
             AnimatedVisibility(
-                visible = showVideoControls && !isVideoLocked,
+                visible = !isInPictureInPictureMode && showVideoControls && !isVideoLocked,
                 enter = fadeIn(tween(180)),
                 exit = fadeOut(tween(240)),
                 modifier = Modifier.align(Alignment.TopCenter)
@@ -491,8 +754,20 @@ private fun FileViewerScreen(
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
+                        .pointerInput(Unit) {
+                            awaitPointerEventScope {
+                                while (true) {
+                                    awaitPointerEvent(PointerEventPass.Initial)
+                                    videoTrackBridge.controlsInteractionTick++
+                                }
+                            }
+                        }
                         .background(ObsidianColors.Background.copy(alpha = 0.64f))
-                        .statusBarsPadding()
+                        .windowInsetsPadding(
+                            WindowInsets.statusBars
+                                .union(WindowInsets.displayCutout)
+                                .union(WindowInsets.navigationBars.only(WindowInsetsSides.Horizontal))
+                        )
                         .padding(horizontal = 10.dp, vertical = 8.dp),
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(8.dp)
@@ -692,7 +967,12 @@ private fun FileViewerScreen(
                 }
             }
 
-            if (showVideoPlaylistSheet) {
+            AnimatedVisibility(
+                visible = !isInPictureInPictureMode && showVideoPlaylistSheet,
+                enter = fadeIn(tween(150)) + slideInHorizontally(tween(200)) { it },
+                exit = fadeOut(tween(130)) + slideOutHorizontally(tween(160)) { it },
+                modifier = Modifier.fillMaxSize()
+            ) {
                 VideoPlaylistBottomSheet(
                     items = allItems,
                     currentIndex = videoIndex,
@@ -813,7 +1093,9 @@ private fun FileViewerScreen(
                     modifier = Modifier
                         .fillMaxWidth()
                         .background(ObsidianColors.Background.copy(alpha = 0.64f))
-                        .statusBarsPadding()
+                        .windowInsetsPadding(
+                            WindowInsets.safeDrawing.only(WindowInsetsSides.Top + WindowInsetsSides.Horizontal)
+                        )
                         .padding(horizontal = 10.dp, vertical = 8.dp),
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(8.dp)
@@ -957,16 +1239,21 @@ private fun FileViewerScreen(
         ) {
             if (!isPdfFullscreen) {
                 // Music-style Hero Header for PDF reader
-                Row(
+                Column(
                     modifier = Modifier
                         .fillMaxWidth()
                         .background(ObsidianColors.ElevatedCard)
-                        .border(1.dp, ObsidianColors.HairlineBorder)
-                        .statusBarsPadding()
-                        .padding(horizontal = 10.dp, vertical = 8.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .windowInsetsPadding(
+                                WindowInsets.safeDrawing.only(WindowInsetsSides.Top + WindowInsetsSides.Horizontal)
+                            )
+                            .padding(horizontal = 10.dp, vertical = 8.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
                     IconButton(
                         onClick = onBack,
                         modifier = Modifier.size(36.dp)
@@ -1084,13 +1371,15 @@ private fun FileViewerScreen(
                                         style = NeoPopTypography.LabelUppercase.copy(color = ObsidianColors.OffWhite)
                                     )
                                 },
-                                onClick = {
-                                    pdfMenuExpanded = false
-                                    onOpenWithExternal(primaryItem)
-                                }
-                            )
+                                    onClick = {
+                                        pdfMenuExpanded = false
+                                        onOpenWithExternal(primaryItem)
+                                    }
+                                )
+                            }
                         }
                     }
+                    HorizontalDivider(color = ObsidianColors.HairlineBorder, thickness = 1.dp)
                 }
             }
 
@@ -1117,18 +1406,27 @@ private fun FileViewerScreen(
         return
     }
 
+    FullscreenSystemBarsEffect(isFullscreen = false)
+
     Scaffold(
         containerColor = ObsidianColors.Background,
+        contentWindowInsets = WindowInsets.safeDrawing.only(WindowInsetsSides.Bottom + WindowInsetsSides.Horizontal),
         topBar = {
-            Row(
+            Column(
                 modifier = Modifier
                     .fillMaxWidth()
                     .background(ObsidianColors.ElevatedCard)
-                    .border(1.dp, ObsidianColors.HairlineBorder)
-                    .padding(horizontal = 10.dp, vertical = 8.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(8.dp)
             ) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .windowInsetsPadding(
+                            WindowInsets.safeDrawing.only(WindowInsetsSides.Top + WindowInsetsSides.Horizontal)
+                        )
+                        .padding(horizontal = 10.dp, vertical = 8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
                 // Borderless back button matching Music player hero section
                 IconButton(
                     onClick = onBack,
@@ -1271,6 +1569,8 @@ private fun FileViewerScreen(
                         )
                     }
                 }
+                }
+                HorizontalDivider(color = ObsidianColors.HairlineBorder, thickness = 1.dp)
             }
         }
     ) { innerPadding ->

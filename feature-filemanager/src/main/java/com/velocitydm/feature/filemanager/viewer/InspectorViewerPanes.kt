@@ -191,7 +191,11 @@ fun ApkInspectorPane(
                 modifier = Modifier.fillMaxWidth()
             ) {
                 if (isInstalling) {
-                    CircularProgressIndicator(color = ObsidianColors.Background, strokeWidth = 2.dp, modifier = Modifier.size(16.dp))
+                    CircularProgressIndicator(
+                        color = ObsidianColors.Background,
+                        strokeWidth = 2.dp,
+                        modifier = Modifier.size(16.dp)
+                    )
                 } else {
                     Icon(Icons.Default.Android, null, tint = ObsidianColors.Background, modifier = Modifier.size(18.dp))
                 }

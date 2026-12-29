@@ -1,10 +1,16 @@
 package com.velocitydm.feature.filemanager.ui
 
 import android.content.Context
+import android.content.IntentSender
+import android.net.Uri
+import android.os.Build
+import android.os.Environment
+import android.provider.DocumentsContract
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.velocitydm.core.storage.db.DownloadDao
 import com.velocitydm.core.storage.db.DownloadEntity
+import com.velocitydm.core.storage.export.SafDocumentUtils
 import com.velocitydm.core.storage.export.StorageExporter
 import com.velocitydm.core.storage.export.TrashEntry
 import com.velocitydm.core.storage.export.TrashRepository
@@ -15,9 +21,11 @@ import com.velocitydm.feature.filemanager.data.ArchivePasswordException
 import com.velocitydm.feature.filemanager.data.FileOperationsRepository
 import com.velocitydm.feature.filemanager.data.FileTreeRepository
 import com.velocitydm.feature.filemanager.data.FileTypeClassifier
+import com.velocitydm.feature.filemanager.data.MediaStoreApprovalException
 import com.velocitydm.feature.filemanager.data.PinnedFolder
 import com.velocitydm.feature.filemanager.data.PinnedFoldersStore
 import com.velocitydm.feature.filemanager.data.PreparedViewerTarget
+import com.velocitydm.feature.filemanager.data.SafGrantRequiredException
 import com.velocitydm.feature.filemanager.model.ChecksumReport
 import com.velocitydm.feature.filemanager.model.DiskMapSegment
 import com.velocitydm.feature.filemanager.model.FileCategory
@@ -38,6 +46,7 @@ import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
@@ -91,6 +100,20 @@ data class DiskMapSheetState(
     val error: String? = null
 )
 
+data class SafGrantPromptState(
+    val title: String,
+    val message: String,
+    val initialUriHint: Uri
+)
+
+private sealed interface PendingSafAction {
+    data class Delete(val targets: List<TreeNode>, val permanent: Boolean) : PendingSafAction
+    data class Rename(val node: TreeNode, val newName: String) : PendingSafAction
+    data class CreateItem(val isFolder: Boolean, val parentNode: TreeNode, val name: String) : PendingSafAction
+    data class PasteTransfer(val transfer: PendingTransfer, val destination: FileNodeLocation) : PendingSafAction
+    data class UnlockNode(val node: TreeNode, val targetDir: String) : PendingSafAction
+}
+
 sealed class FileManagerEvent {
     data class ToastMessage(val message: String) : FileManagerEvent()
     data class LaunchViewer(
@@ -99,7 +122,13 @@ sealed class FileManagerEvent {
         val siblingTargets: List<PreparedViewerTarget> = emptyList(),
         val initialIndex: Int = 0
     ) : FileManagerEvent()
+    data class InstallApk(
+        val uriString: String,
+        val fileName: String
+    ) : FileManagerEvent()
     data object RequestAllFilesPermission : FileManagerEvent()
+    data class RequestSafFolderAccess(val initialUriHint: Uri?) : FileManagerEvent()
+    data class RequestMediaStoreApproval(val intentSender: IntentSender) : FileManagerEvent()
 }
 
 @HiltViewModel
@@ -187,6 +216,12 @@ class FileManagerViewModel @Inject constructor(
     private val _propertiesSheet = MutableStateFlow<PropertiesSheetState?>(null)
     val propertiesSheet: StateFlow<PropertiesSheetState?> = _propertiesSheet.asStateFlow()
 
+    private val _safGrantPrompt = MutableStateFlow<SafGrantPromptState?>(null)
+    val safGrantPrompt: StateFlow<SafGrantPromptState?> = _safGrantPrompt.asStateFlow()
+
+    private var pendingSafAction: PendingSafAction? = null
+    private var pendingSafBlockedPaths: List<String> = emptyList()
+
     private val _events = MutableSharedFlow<FileManagerEvent>(extraBufferCapacity = 16)
     val events: SharedFlow<FileManagerEvent> = _events.asSharedFlow()
 
@@ -198,10 +233,22 @@ class FileManagerViewModel @Inject constructor(
 
     init {
         refreshTrashEntries()
+        val structuralDownloadsFlow = downloadsFlow.distinctUntilChanged { old, new ->
+            old.size == new.size && old.indices.all { idx ->
+                val a = old[idx]
+                val b = new[idx]
+                a.id == b.id &&
+                    a.status == b.status &&
+                    a.finalUri == b.finalUri &&
+                    a.fileName == b.fileName &&
+                    a.customSafTreeUri == b.customSafTreeUri &&
+                    a.createdAt == b.createdAt
+            }
+        }
         viewModelScope.launch {
             combine(
                 settings,
-                downloadsFlow,
+                structuralDownloadsFlow,
                 storageExporter.storageChanges
             ) { s, dl, _ -> s to dl }.collectLatest { (s, dl) ->
                 refreshPane(0, s, dl)
@@ -281,15 +328,36 @@ class FileManagerViewModel @Inject constructor(
     fun getDefaultVelocityPath(): String = fileTreeRepository.getDefaultVelocityPath()
     fun getInternalStoragePath(): String = fileTreeRepository.getInternalStorageRootPath()
 
+    fun resolveLocalPathForPin(node: TreeNode): String? {
+        return when (val loc = node.location) {
+            is FileNodeLocation.LocalFile -> loc.path
+            is FileNodeLocation.SafNode -> {
+                val docUri = runCatching { Uri.parse(loc.documentUri) }.getOrNull() ?: return null
+                val docId = runCatching {
+                    if (DocumentsContract.isDocumentUri(context, docUri)) {
+                        DocumentsContract.getDocumentId(docUri)
+                    } else {
+                        DocumentsContract.getTreeDocumentId(Uri.parse(loc.treeUri))
+                    }
+                }.getOrNull() ?: return null
+                if (!docId.startsWith("primary:", ignoreCase = true)) return null
+                val rel = docId.substringAfter(':').trim('/')
+                val extRoot = getInternalStoragePath().trimEnd('/')
+                if (rel.isEmpty()) extRoot else "$extRoot/$rel"
+            }
+            else -> null
+        }
+    }
+
     fun isFolderPinned(node: TreeNode): Boolean {
-        val path = (node.location as? FileNodeLocation.LocalFile)?.path ?: return false
+        val path = resolveLocalPathForPin(node) ?: return false
         return _pinnedFolders.value.any { it.path == path }
     }
 
     fun togglePinFolder(node: TreeNode) {
-        val loc = node.location as? FileNodeLocation.LocalFile ?: return
         if (!node.isDirectory) return
-        val pinnedNow = pinnedFoldersStore.togglePin(loc.path, node.name)
+        val path = resolveLocalPathForPin(node) ?: return
+        val pinnedNow = pinnedFoldersStore.togglePin(path, node.name)
         _pinnedFolders.value = pinnedFoldersStore.getPinned()
         _events.tryEmit(
             FileManagerEvent.ToastMessage(if (pinnedNow) "Pinned ${node.name}" else "Unpinned ${node.name}")
@@ -407,12 +475,16 @@ class FileManagerViewModel @Inject constructor(
             return
         }
 
-        when (node.location) {
+        when (val loc = node.location) {
             is FileNodeLocation.PermissionGate -> {
                 _events.tryEmit(FileManagerEvent.RequestAllFilesPermission)
             }
             is FileNodeLocation.EmptyNotice -> Unit
             else -> {
+                if (node.requiresPermission && !fileTreeRepository.hasAllFilesAccess()) {
+                    promptAccessForLockedNode(node)
+                    return
+                }
                 if (node.isExpandable) {
                     toggleExpand(paneIndex, node)
                 } else {
@@ -472,6 +544,10 @@ class FileManagerViewModel @Inject constructor(
     }
 
     fun toggleExpand(paneIndex: Int, node: TreeNode) {
+        if (node.requiresPermission && !fileTreeRepository.hasAllFilesAccess()) {
+            promptAccessForLockedNode(node)
+            return
+        }
         val stateFlow = paneFlow(paneIndex)
         val currentlyExpanded = stateFlow.value.expandedIds.contains(node.id)
         if (currentlyExpanded) {
@@ -563,6 +639,18 @@ class FileManagerViewModel @Inject constructor(
                     if (isText) ViewerType.TEXT else ViewerType.HEX
                 } else {
                     viewerType
+                }
+
+                if (forcedViewer == null &&
+                    resolvedViewer == ViewerType.APK &&
+                    FileTypeClassifier.extensionOf(node.name) == "apk"
+                ) {
+                    val installUri = target.localFile?.let { Uri.fromFile(it).toString() }
+                        ?: target.contentUri?.toString()
+                    if (!installUri.isNullOrBlank()) {
+                        _events.tryEmit(FileManagerEvent.InstallApk(installUri, node.name))
+                        return@onSuccess
+                    }
                 }
 
                 val (siblings, initialIdx) = collectSiblingTargets(paneIndex, node, resolvedViewer)
@@ -669,12 +757,26 @@ class FileManagerViewModel @Inject constructor(
         }
         searchJobs[safePane] = viewModelScope.launch {
             val st = paneFlow(safePane).value
+            val currentSettings = settings.value
             val searchBasePath = st.currentDirPath ?: fileTreeRepository.getDefaultVelocityPath()
+            val rootLoc: FileNodeLocation = if (st.currentDirPath == null && !currentSettings.safTreeUri.isNullOrBlank()) {
+                val treeUri = Uri.parse(currentSettings.safTreeUri)
+                val rootId = runCatching { DocumentsContract.getTreeDocumentId(treeUri) }.getOrNull()
+                val docUri = if (!rootId.isNullOrBlank()) {
+                    DocumentsContract.buildDocumentUriUsingTree(treeUri, rootId)
+                } else {
+                    treeUri
+                }
+                FileNodeLocation.SafNode(currentSettings.safTreeUri!!, docUri.toString(), "")
+            } else {
+                fileTreeRepository.resolveSafNodeForPath(searchBasePath, currentSettings)
+                    ?: FileNodeLocation.LocalFile(searchBasePath)
+            }
             val found = fileTreeRepository.searchInTree(
-                rootLocation = FileNodeLocation.LocalFile(searchBasePath),
+                rootLocation = rootLoc,
                 rootKind = if (st.currentDirPath == null) TreeRootKind.VELOCITY_DOWNLOADS else TreeRootKind.INTERNAL_STORAGE,
                 query = query,
-                showHidden = settings.value.showHiddenFiles
+                showHidden = currentSettings.showHiddenFiles
             )
             paneFlow(safePane).update { cur ->
                 if (cur.searchActive && cur.searchQuery == query) {
@@ -745,25 +847,40 @@ class FileManagerViewModel @Inject constructor(
         val transfer = _pendingTransfer.value ?: return
         val destNode = resolveActiveDirectoryNode(targetPaneIndex)
         if (destNode == null) {
-            _events.tryEmit(FileManagerEvent.ToastMessage("Grant All Files Access or choose a writable folder"))
+            _events.tryEmit(FileManagerEvent.ToastMessage("Grant Folder Access or open a writable folder first"))
             return
         }
+        executePasteTransfer(transfer, destNode.location, destNode.name)
+    }
 
+    private fun executePasteTransfer(
+        transfer: PendingTransfer,
+        destination: FileNodeLocation,
+        destLabel: String
+    ) {
         viewModelScope.launch {
-            fileOperationsRepository.copyOrMove(transfer.sources, destNode.location, transfer.isMove)
+            fileOperationsRepository.copyOrMove(transfer.sources, destination, transfer.isMove)
                 .onSuccess { count ->
                     _pendingTransfer.value = null
                     _autoDualPaneForTransfer.value = false
                     _events.tryEmit(
                         FileManagerEvent.ToastMessage(
-                            "${if (transfer.isMove) "Moved" else "Copied"} $count item(s) to ${destNode.name}"
+                            "${if (transfer.isMove) "Moved" else "Copied"} $count item(s) to $destLabel"
                         )
                     )
                     refreshAll()
                 }
                 .onFailure { err ->
-                    _events.tryEmit(FileManagerEvent.ToastMessage("Paste failed: ${err.message}"))
-                    refreshAll()
+                    if (err is SafGrantRequiredException) {
+                        requestSafGrantForAction(
+                            err = err,
+                            action = PendingSafAction.PasteTransfer(transfer, destination),
+                            title = "FOLDER ACCESS REQUIRED"
+                        )
+                    } else {
+                        _events.tryEmit(FileManagerEvent.ToastMessage("Paste failed: ${err.message}"))
+                        refreshAll()
+                    }
                 }
         }
     }
@@ -797,31 +914,63 @@ class FileManagerViewModel @Inject constructor(
                     rootKind = TreeRootKind.VELOCITY_DOWNLOADS
                 )
             } else {
-                val dir = fileOperationsRepository.getDefaultVelocityDownloadsDir().apply { mkdirs() }
+                val velSaf = fileTreeRepository.resolveSafNodeForPath(
+                    fileOperationsRepository.getDefaultVelocityDownloadsDir().absolutePath,
+                    settings.value
+                )
+                if (velSaf != null) {
+                    TreeNode(
+                        id = "root:saf:velocity",
+                        parentId = null,
+                        name = "Download/Velocity",
+                        depth = 0,
+                        isDirectory = true,
+                        isExpandable = true,
+                        location = velSaf,
+                        rootKind = TreeRootKind.VELOCITY_DOWNLOADS
+                    )
+                } else {
+                    val dir = fileOperationsRepository.getDefaultVelocityDownloadsDir().apply { mkdirs() }
+                    TreeNode(
+                        id = "root:velocity",
+                        parentId = null,
+                        name = "Download/Velocity",
+                        depth = 0,
+                        isDirectory = true,
+                        isExpandable = true,
+                        location = FileNodeLocation.LocalFile(dir.absolutePath),
+                        rootKind = TreeRootKind.VELOCITY_DOWNLOADS
+                    )
+                }
+            }
+        } else {
+            val safLoc = fileTreeRepository.resolveSafNodeForPath(st.currentDirPath, settings.value)
+            if (safLoc != null) {
+                val title = fileTreeRepository.displayTitleFor(st.currentDirPath, settings.value)
                 TreeNode(
-                    id = "root:velocity",
+                    id = "root:saf:${st.currentDirPath}",
                     parentId = null,
-                    name = "Download/Velocity",
+                    name = title,
                     depth = 0,
                     isDirectory = true,
                     isExpandable = true,
-                    location = FileNodeLocation.LocalFile(dir.absolutePath),
-                    rootKind = TreeRootKind.VELOCITY_DOWNLOADS
+                    location = safLoc,
+                    rootKind = TreeRootKind.INTERNAL_STORAGE
                 )
-            }
-        } else if (fileTreeRepository.hasAllFilesAccess()) {
-            val title = fileTreeRepository.displayTitleFor(st.currentDirPath, settings.value)
-            TreeNode(
-                id = "root:local:${st.currentDirPath}",
-                parentId = null,
-                name = title,
-                depth = 0,
-                isDirectory = true,
-                isExpandable = true,
-                location = FileNodeLocation.LocalFile(st.currentDirPath),
-                rootKind = TreeRootKind.INTERNAL_STORAGE
-            )
-        } else null
+            } else if (fileTreeRepository.hasAllFilesAccess()) {
+                val title = fileTreeRepository.displayTitleFor(st.currentDirPath, settings.value)
+                TreeNode(
+                    id = "root:local:${st.currentDirPath}",
+                    parentId = null,
+                    name = title,
+                    depth = 0,
+                    isDirectory = true,
+                    isExpandable = true,
+                    location = FileNodeLocation.LocalFile(st.currentDirPath),
+                    rootKind = TreeRootKind.INTERNAL_STORAGE
+                )
+            } else null
+        }
     }
 
     // --- Create / Rename / Delete / Archive ---
@@ -850,18 +999,31 @@ class FileManagerViewModel @Inject constructor(
 
     fun submitCreateItem(name: String) {
         val req = _createItemRequest.value ?: return
+        executeCreateItem(req.isFolder, req.parentNode, name)
+    }
+
+    private fun executeCreateItem(isFolder: Boolean, parentNode: TreeNode, name: String) {
         viewModelScope.launch {
-            val res = if (req.isFolder) {
-                fileOperationsRepository.createFolder(req.parentNode.location, name)
+            val res = if (isFolder) {
+                fileOperationsRepository.createFolder(parentNode.location, name)
             } else {
-                fileOperationsRepository.createTextFile(req.parentNode.location, name)
+                fileOperationsRepository.createTextFile(parentNode.location, name)
             }
             res.onSuccess {
                 _createItemRequest.value = null
                 _events.tryEmit(FileManagerEvent.ToastMessage("Created $name"))
                 refreshAll()
             }.onFailure { err ->
-                _events.tryEmit(FileManagerEvent.ToastMessage(err.message ?: "Create failed"))
+                if (err is SafGrantRequiredException) {
+                    _createItemRequest.value = null
+                    requestSafGrantForAction(
+                        err = err,
+                        action = PendingSafAction.CreateItem(isFolder, parentNode, name),
+                        title = "FOLDER ACCESS REQUIRED"
+                    )
+                } else {
+                    _events.tryEmit(FileManagerEvent.ToastMessage(err.message ?: "Create failed"))
+                }
             }
         }
     }
@@ -876,6 +1038,10 @@ class FileManagerViewModel @Inject constructor(
 
     fun submitRename(newName: String) {
         val target = _renameTarget.value ?: return
+        executeRename(target, newName)
+    }
+
+    private fun executeRename(target: TreeNode, newName: String) {
         viewModelScope.launch {
             fileOperationsRepository.renameNode(target, newName)
                 .onSuccess {
@@ -884,7 +1050,16 @@ class FileManagerViewModel @Inject constructor(
                     refreshAll()
                 }
                 .onFailure { err ->
-                    _events.tryEmit(FileManagerEvent.ToastMessage(err.message ?: "Rename failed"))
+                    if (err is SafGrantRequiredException) {
+                        _renameTarget.value = null
+                        requestSafGrantForAction(
+                            err = err,
+                            action = PendingSafAction.Rename(target, newName),
+                            title = "FOLDER ACCESS REQUIRED"
+                        )
+                    } else {
+                        _events.tryEmit(FileManagerEvent.ToastMessage(err.message ?: "Rename failed"))
+                    }
                 }
         }
     }
@@ -920,9 +1095,15 @@ class FileManagerViewModel @Inject constructor(
         _deleteConfirmTargets.value = null
     }
 
+    private var pendingMediaStoreApproval: MediaStoreApprovalException? = null
+
     fun confirmDelete(permanent: Boolean = false) {
         val targets = _deleteConfirmTargets.value ?: return
         _deleteConfirmTargets.value = null
+        executeDelete(targets, permanent)
+    }
+
+    private fun executeDelete(targets: List<TreeNode>, permanent: Boolean) {
         viewModelScope.launch {
             fileOperationsRepository.deleteNodes(targets, permanent = permanent)
                 .onSuccess { count ->
@@ -938,9 +1119,151 @@ class FileManagerViewModel @Inject constructor(
                     refreshAll()
                 }
                 .onFailure { err ->
-                    _events.tryEmit(FileManagerEvent.ToastMessage("Delete failed: ${err.message}"))
-                    refreshAll()
+                    when (err) {
+                        is MediaStoreApprovalException -> {
+                            pendingMediaStoreApproval = err
+                            _events.tryEmit(FileManagerEvent.RequestMediaStoreApproval(err.intentSender))
+                        }
+                        is SafGrantRequiredException -> {
+                            requestSafGrantForAction(
+                                err = err,
+                                action = PendingSafAction.Delete(targets, permanent),
+                                title = "FOLDER ACCESS REQUIRED"
+                            )
+                        }
+                        else -> {
+                            _events.tryEmit(FileManagerEvent.ToastMessage("Delete failed: ${err.message}"))
+                            refreshAll()
+                        }
+                    }
                 }
+        }
+    }
+
+    private fun promptAccessForLockedNode(node: TreeNode) {
+        val localPath = (node.location as? FileNodeLocation.LocalFile)?.path
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R && localPath != null) {
+            val targetDir = if (node.isDirectory) localPath else (java.io.File(localPath).parent ?: localPath)
+            val err = SafGrantRequiredException(
+                blockedPaths = listOf(targetDir),
+                suggestedInitialUri = SafDocumentUtils.suggestInitialUriForPaths(listOf(targetDir))
+            )
+            requestSafGrantForAction(
+                err = err,
+                action = PendingSafAction.UnlockNode(node, targetDir),
+                title = "FOLDER ACCESS REQUIRED"
+            )
+        } else {
+            _events.tryEmit(FileManagerEvent.RequestAllFilesPermission)
+        }
+    }
+
+    private fun requestSafGrantForAction(
+        err: SafGrantRequiredException,
+        action: PendingSafAction,
+        title: String
+    ) {
+        pendingSafAction = action
+        pendingSafBlockedPaths = err.blockedPaths
+        val sampleName = err.blockedPaths.firstOrNull()?.substringAfterLast('/')?.takeIf { it.isNotBlank() }
+        val detail = if (sampleName != null) {
+            "Android Scoped Storage blocks modifying \"$sampleName\" directly without folder permission.\n\nTap GRANT ACCESS, then select \"Use this folder\" at the bottom of the picker."
+        } else {
+            err.message ?: "Tap GRANT ACCESS and choose \"Use this folder\"."
+        }
+        _safGrantPrompt.value = SafGrantPromptState(
+            title = title,
+            message = detail,
+            initialUriHint = err.suggestedInitialUri
+        )
+    }
+
+    fun dismissSafGrantPrompt() {
+        _safGrantPrompt.value = null
+        pendingSafAction = null
+        pendingSafBlockedPaths = emptyList()
+    }
+
+    fun confirmSafGrantPrompt() {
+        val prompt = _safGrantPrompt.value ?: return
+        _safGrantPrompt.value = null
+        _events.tryEmit(FileManagerEvent.RequestSafFolderAccess(prompt.initialUriHint))
+    }
+
+    fun onSafFolderGranted(uri: Uri?) {
+        val pending = pendingSafAction
+        val blocked = pendingSafBlockedPaths
+        pendingSafAction = null
+        pendingSafBlockedPaths = emptyList()
+
+        if (uri == null) {
+            if (pending != null) {
+                _events.tryEmit(FileManagerEvent.ToastMessage("Folder permission not granted"))
+            }
+            return
+        }
+
+        val persisted = SafDocumentUtils.takePersistableTreePermission(context, uri)
+        if (!persisted) {
+            _events.tryEmit(FileManagerEvent.ToastMessage("Unable to persist folder permission"))
+            return
+        }
+
+        refreshAll()
+
+        if (pending == null) {
+            val folderLabel = SafDocumentUtils.describeTreeUri(context, uri)
+            _events.tryEmit(FileManagerEvent.ToastMessage("Folder linked: $folderLabel"))
+            return
+        }
+
+        val preferredSaf = settings.value.safTreeUri
+        val allCovered = blocked.isEmpty() || blocked.all {
+            SafDocumentUtils.isPathCoveredByWritableSafTree(context, it, preferredSaf)
+        }
+        if (!allCovered) {
+            val neededName = blocked.firstOrNull()?.substringAfterLast('/') ?: "target folder"
+            _events.tryEmit(
+                FileManagerEvent.ToastMessage("Selected folder does not cover \"$neededName\" — select \"$neededName\" or a parent folder")
+            )
+            return
+        }
+
+        when (pending) {
+            is PendingSafAction.Delete -> executeDelete(pending.targets, pending.permanent)
+            is PendingSafAction.Rename -> executeRename(pending.node, pending.newName)
+            is PendingSafAction.CreateItem -> executeCreateItem(pending.isFolder, pending.parentNode, pending.name)
+            is PendingSafAction.PasteTransfer -> executePasteTransfer(pending.transfer, pending.destination, "target")
+            is PendingSafAction.UnlockNode -> {
+                val label = SafDocumentUtils.describeTreeUri(context, uri)
+                _events.tryEmit(FileManagerEvent.ToastMessage("Access granted: $label"))
+            }
+        }
+    }
+
+    fun onMediaStoreApprovalResult(approved: Boolean) {
+        val pending = pendingMediaStoreApproval ?: return
+        pendingMediaStoreApproval = null
+        viewModelScope.launch {
+            fileOperationsRepository.finalizeStagedTrash(
+                entries = pending.stagedTrashEntries,
+                approved = approved && !pending.permanent
+            )
+            clearSelection(0)
+            clearSelection(1)
+            refreshTrashEntries()
+            if (approved) {
+                val total = pending.deletedSoFar + pending.pendingCount
+                val msg = if (pending.permanent) {
+                    "Deleted $total item(s) permanently"
+                } else {
+                    "Moved $total item(s) to Trash"
+                }
+                _events.tryEmit(FileManagerEvent.ToastMessage(msg))
+            } else if (pending.deletedSoFar > 0) {
+                _events.tryEmit(FileManagerEvent.ToastMessage("Modified ${pending.deletedSoFar} item(s); remaining cancelled"))
+            }
+            refreshAll()
         }
     }
 
@@ -1062,13 +1385,40 @@ class FileManagerViewModel @Inject constructor(
 
     fun openCurrentFolderDiskMap(paneIndex: Int) {
         val st = paneFlow(paneIndex).value
-        val dirPath = st.currentDirPath ?: fileTreeRepository.getDefaultVelocityPath()
-        loadDiskMapForLocation(st.displayTitle, FileNodeLocation.LocalFile(dirPath))
+        val currentSettings = settings.value
+        val loc: FileNodeLocation = if (st.currentDirPath == null) {
+            if (!currentSettings.safTreeUri.isNullOrBlank()) {
+                val treeUri = Uri.parse(currentSettings.safTreeUri)
+                val rootId = runCatching { DocumentsContract.getTreeDocumentId(treeUri) }.getOrNull()
+                val docUri = if (!rootId.isNullOrBlank()) {
+                    DocumentsContract.buildDocumentUriUsingTree(treeUri, rootId)
+                } else treeUri
+                FileNodeLocation.SafNode(currentSettings.safTreeUri!!, docUri.toString(), "")
+            } else {
+                val velPath = fileTreeRepository.getDefaultVelocityPath()
+                fileTreeRepository.resolveSafNodeForPath(velPath, currentSettings)
+                    ?: FileNodeLocation.LocalFile(velPath)
+            }
+        } else {
+            fileTreeRepository.resolveSafNodeForPath(st.currentDirPath, currentSettings)
+                ?: FileNodeLocation.LocalFile(st.currentDirPath)
+        }
+        loadDiskMapForLocation(st.displayTitle, loc)
     }
 
     fun drillDownDiskMap(segment: DiskMapSegment) {
         if (!segment.isDirectory) return
-        loadDiskMapForLocation(segment.name, FileNodeLocation.LocalFile(segment.path))
+        val currentLoc = _diskMapSheet.value?.location
+        val nextLoc = if (currentLoc is FileNodeLocation.SafNode) {
+            FileNodeLocation.SafNode(
+                treeUri = currentLoc.treeUri,
+                documentUri = segment.path,
+                relativePath = if (currentLoc.relativePath.isBlank()) segment.name else "${currentLoc.relativePath}/${segment.name}"
+            )
+        } else {
+            FileNodeLocation.LocalFile(segment.path)
+        }
+        loadDiskMapForLocation(segment.name, nextLoc)
     }
 
     fun dismissDiskMap() {

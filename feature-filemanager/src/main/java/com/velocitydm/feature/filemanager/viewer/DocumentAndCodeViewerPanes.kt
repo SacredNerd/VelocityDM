@@ -27,14 +27,20 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.WindowInsetsSides
+import androidx.compose.foundation.layout.asPaddingValues
 import androidx.compose.foundation.layout.aspectRatio
+import androidx.compose.foundation.layout.displayCutout
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
-import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.foundation.layout.only
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
@@ -211,6 +217,7 @@ fun PdfViewerPane(
 
     var renderer by remember { mutableStateOf<PdfRenderer?>(null) }
     var pfd by remember { mutableStateOf<ParcelFileDescriptor?>(null) }
+    var tempPdfFile by remember { mutableStateOf<File?>(null) }
     var pageCount by remember { mutableIntStateOf(0) }
     var errorMessage by remember { mutableStateOf<String?>(null) }
     var darkInvert by remember { mutableStateOf(initialSaved.darkInvert) }
@@ -302,8 +309,10 @@ fun PdfViewerPane(
             pageBitmaps.clear()
             runCatching { renderer?.close() }
             runCatching { pfd?.close() }
+            runCatching { tempPdfFile?.delete() }
             renderer = null
             pfd = null
+            tempPdfFile = null
         }
     }
 
@@ -315,16 +324,39 @@ fun PdfViewerPane(
                     ParcelFileDescriptor.open(file, ParcelFileDescriptor.MODE_READ_ONLY)
                 } else {
                     val uri = Uri.parse(item.contentUri ?: error("Missing PDF URI"))
-                    context.contentResolver.openFileDescriptor(uri, "r")
-                        ?: error("Unable to open PDF descriptor")
+                    runCatching { context.contentResolver.openFileDescriptor(uri, "r") }.getOrNull()
+                        ?: run {
+                            val tmp = File.createTempFile("pdf_view_", ".pdf", context.cacheDir)
+                            tempPdfFile = tmp
+                            context.contentResolver.openInputStream(uri)?.use { input ->
+                                tmp.outputStream().use { out -> input.copyTo(out, 64 * 1024) }
+                            } ?: error("Unable to open PDF stream")
+                            ParcelFileDescriptor.open(tmp, ParcelFileDescriptor.MODE_READ_ONLY)
+                        }
                 }
                 pfd = descriptor
                 val pdf = try {
                     PdfRenderer(descriptor)
+                } catch (sec: SecurityException) {
+                    runCatching { descriptor.close() }
+                    pfd = null
+                    throw sec
                 } catch (t: Throwable) {
                     runCatching { descriptor.close() }
                     pfd = null
-                    throw t
+                    val uri = item.contentUri?.let { Uri.parse(it) }
+                    if (uri != null && tempPdfFile == null) {
+                        val tmp = File.createTempFile("pdf_view_", ".pdf", context.cacheDir)
+                        tempPdfFile = tmp
+                        context.contentResolver.openInputStream(uri)?.use { input ->
+                            tmp.outputStream().use { out -> input.copyTo(out, 64 * 1024) }
+                        } ?: throw t
+                        val fallbackFd = ParcelFileDescriptor.open(tmp, ParcelFileDescriptor.MODE_READ_ONLY)
+                        pfd = fallbackFd
+                        PdfRenderer(fallbackFd)
+                    } else {
+                        throw t
+                    }
                 }
                 renderer = pdf
                 pageCount = pdf.pageCount
@@ -355,6 +387,12 @@ fun PdfViewerPane(
         modifier = modifier
             .fillMaxSize()
             .background(ObsidianColors.Background)
+            .then(
+                if (isFullscreen) Modifier
+                else Modifier.windowInsetsPadding(
+                    WindowInsets.safeDrawing.only(WindowInsetsSides.Bottom + WindowInsetsSides.Horizontal)
+                )
+            )
     ) {
         Column(modifier = Modifier.fillMaxSize()) {
             // Controls strip (hidden in fullscreen mode)
@@ -494,7 +532,11 @@ fun PdfViewerPane(
                                 translationY = panOffset.y
                             }
                             .padding(horizontal = if (isFullscreen) 0.dp else 8.dp),
-                        contentPadding = PaddingValues(vertical = if (isFullscreen) 4.dp else 10.dp),
+                        contentPadding = if (isFullscreen) {
+                            WindowInsets.displayCutout.asPaddingValues()
+                        } else {
+                            PaddingValues(vertical = 10.dp)
+                        },
                         verticalArrangement = Arrangement.spacedBy(10.dp)
                     ) {
                         items(pageCount, key = { it }) { pageIdx ->
@@ -587,7 +629,9 @@ fun PdfViewerPane(
             exit = fadeOut(tween(220)),
             modifier = Modifier
                 .align(Alignment.BottomCenter)
-                .navigationBarsPadding()
+                .windowInsetsPadding(
+                    WindowInsets.safeDrawing.only(WindowInsetsSides.Bottom + WindowInsetsSides.Horizontal)
+                )
                 .padding(14.dp)
         ) {
             val pillShape = RoundedCornerShape(12.dp)

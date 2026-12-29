@@ -61,6 +61,7 @@ object TreeHierarchyUtils {
         sortMode: FileSortMode,
         ascending: Boolean
     ): List<TreeNode> {
+        val gateComparator = compareBy<TreeNode> { it.location !is FileNodeLocation.PermissionGate }
         val dirComparator = compareBy<TreeNode> { !it.isDirectory }
         val baseComparator = when (sortMode) {
             FileSortMode.NAME -> compareBy<TreeNode> { it.name.lowercase() }
@@ -71,6 +72,6 @@ object TreeHierarchyUtils {
             }.thenBy { it.name.lowercase() }
         }
         val directed = if (ascending) baseComparator else baseComparator.reversed()
-        return nodes.sortedWith(dirComparator.then(directed))
+        return nodes.sortedWith(gateComparator.then(dirComparator).then(directed))
     }
 }

@@ -8,7 +8,8 @@ internal data class SavedVideoState(
     val positionMs: Long = 0L,
     val speed: Float = 1f,
     val subtitlesVisible: Boolean = true,
-    val isMuted: Boolean = false
+    val isMuted: Boolean = false,
+    val backgroundPlay: Boolean = false
 )
 
 /**
@@ -21,6 +22,9 @@ internal object VideoPlaybackPrefs {
     private const val KEY_SPEED = "video_speed"
     private const val KEY_SUBTITLES_VISIBLE = "video_subtitles_visible"
     private const val KEY_MUTED = "video_muted"
+    private const val KEY_BACKGROUND_PLAY = "video_background_play"
+    private const val KEY_FIT_MODE_LANDSCAPE = "video_fit_mode_landscape"
+    private const val KEY_FIT_MODE_PORTRAIT = "video_fit_mode_portrait"
     private const val MAX_TRACKED_VIDEOS = 200
 
     private fun prefs(context: Context): SharedPreferences =
@@ -43,7 +47,8 @@ internal object VideoPlaybackPrefs {
             positionMs = pos,
             speed = p.getFloat(KEY_SPEED, 1f).coerceIn(0.25f, 3f),
             subtitlesVisible = p.getBoolean(KEY_SUBTITLES_VISIBLE, true),
-            isMuted = p.getBoolean(KEY_MUTED, false)
+            isMuted = p.getBoolean(KEY_MUTED, false),
+            backgroundPlay = p.getBoolean(KEY_BACKGROUND_PLAY, false)
         )
     }
 
@@ -75,12 +80,28 @@ internal object VideoPlaybackPrefs {
         context: Context,
         speed: Float,
         subtitlesVisible: Boolean,
-        isMuted: Boolean
+        isMuted: Boolean,
+        backgroundPlay: Boolean
     ) {
         prefs(context).edit()
             .putFloat(KEY_SPEED, speed)
             .putBoolean(KEY_SUBTITLES_VISIBLE, subtitlesVisible)
             .putBoolean(KEY_MUTED, isMuted)
+            .putBoolean(KEY_BACKGROUND_PLAY, backgroundPlay)
             .apply()
+    }
+
+    fun loadFitMode(context: Context, isHorizontal: Boolean): String {
+        val p = prefs(context)
+        return if (isHorizontal) {
+            p.getString(KEY_FIT_MODE_LANDSCAPE, "FILL") ?: "FILL"
+        } else {
+            p.getString(KEY_FIT_MODE_PORTRAIT, "FIT") ?: "FIT"
+        }
+    }
+
+    fun saveFitMode(context: Context, isHorizontal: Boolean, modeName: String) {
+        val key = if (isHorizontal) KEY_FIT_MODE_LANDSCAPE else KEY_FIT_MODE_PORTRAIT
+        prefs(context).edit().putString(key, modeName).apply()
     }
 }

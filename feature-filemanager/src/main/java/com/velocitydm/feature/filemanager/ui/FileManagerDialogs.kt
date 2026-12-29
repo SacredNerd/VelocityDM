@@ -615,6 +615,55 @@ fun DeleteNodesConfirmDialog(
 }
 
 @Composable
+fun SafGrantPromptDialog(
+    state: SafGrantPromptState,
+    onDismiss: () -> Unit,
+    onGrantAccess: () -> Unit
+) {
+    val shape = RoundedCornerShape(12.dp)
+    Dialog(onDismissRequest = onDismiss) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .clip(shape)
+                .background(ObsidianColors.ElevatedCard, shape)
+                .border(1.dp, ObsidianColors.NeoGold.copy(alpha = 0.6f), shape)
+                .padding(20.dp)
+        ) {
+            Text(state.title, style = NeoPopTypography.HeadlineMedium.copy(color = ObsidianColors.NeoGold))
+            Spacer(modifier = Modifier.height(8.dp))
+            Text(state.message, style = NeoPopTypography.BodyMedium)
+            Spacer(modifier = Modifier.height(18.dp))
+            Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                NeoPopButton(
+                    onClick = onDismiss,
+                    faceColor = ObsidianColors.SubtleSurface,
+                    edgeColor = ObsidianColors.HairlineBorder,
+                    bottomEdgeColor = ObsidianColors.Background,
+                    height = 44.dp,
+                    modifier = Modifier.weight(1f)
+                ) {
+                    Text("CANCEL", style = NeoPopTypography.LabelUppercase)
+                }
+                NeoPopButton(
+                    onClick = onGrantAccess,
+                    faceColor = ObsidianColors.NeoGold,
+                    edgeColor = ObsidianColors.NeoGoldDim,
+                    bottomEdgeColor = ObsidianColors.NeoGoldDim,
+                    height = 44.dp,
+                    modifier = Modifier.weight(1.3f)
+                ) {
+                    Text(
+                        "GRANT ACCESS",
+                        style = NeoPopTypography.LabelUppercase.copy(color = ObsidianColors.Background, fontSize = 10.sp)
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
 fun PropertiesDialog(
     state: PropertiesSheetState,
     onComputeChecksums: () -> Unit,

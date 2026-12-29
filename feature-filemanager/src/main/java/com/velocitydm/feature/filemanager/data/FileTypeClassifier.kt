@@ -125,6 +125,7 @@ object FileTypeClassifier {
         if (isDirectory) return FileCategory.FOLDER
         val ext = extensionOf(fileName)
         val cleanName = fileName.substringAfterLast('/').lowercase()
+        val cleanMime = mimeHint?.substringBefore(';')?.trim()?.lowercase()
 
         return when {
             ext in imageExtensions -> FileCategory.IMAGE
@@ -141,12 +142,39 @@ object FileTypeClassifier {
             ext in codeExtensions -> FileCategory.CODE
             ext in textExtensions || cleanName in setOf("makefile", "dockerfile", "readme", "license") ->
                 FileCategory.TEXT
-            mimeHint?.startsWith("image/") == true -> FileCategory.IMAGE
-            mimeHint?.startsWith("video/") == true -> FileCategory.VIDEO
-            mimeHint?.startsWith("audio/") == true -> FileCategory.AUDIO
-            mimeHint == "application/pdf" -> FileCategory.PDF
-            mimeHint == "application/zip" -> FileCategory.ARCHIVE
-            mimeHint?.startsWith("text/") == true -> FileCategory.TEXT
+            cleanMime?.startsWith("image/") == true -> FileCategory.IMAGE
+            cleanMime?.startsWith("video/") == true -> FileCategory.VIDEO
+            cleanMime?.startsWith("audio/") == true -> FileCategory.AUDIO
+            cleanMime == "application/pdf" -> FileCategory.PDF
+            cleanMime == "application/vnd.android.package-archive" -> FileCategory.APK
+            cleanMime == "application/x-bittorrent" -> FileCategory.TORRENT
+            cleanMime == "application/zip" -> FileCategory.ARCHIVE
+            cleanMime in setOf("application/x-sqlite3", "application/vnd.sqlite3") -> FileCategory.SQLITE
+            cleanMime?.startsWith("font/") == true ||
+                cleanMime in setOf(
+                    "application/font-ttf",
+                    "application/font-otf",
+                    "application/x-font-ttf",
+                    "application/x-font-otf"
+                ) -> FileCategory.FONT
+            cleanMime in setOf("text/html", "application/xhtml+xml") -> FileCategory.HTML
+            cleanMime in setOf("text/markdown", "text/x-markdown") -> FileCategory.MARKDOWN
+            cleanMime in setOf(
+                "application/json",
+                "application/xml",
+                "text/xml",
+                "application/javascript",
+                "application/x-javascript",
+                "application/yaml",
+                "application/x-yaml",
+                "application/toml",
+                "application/sql"
+            ) -> FileCategory.CODE
+            cleanMime in setOf(
+                "application/x-subrip",
+                "application/ttml+xml",
+                "text/vtt"
+            ) || cleanMime?.startsWith("text/") == true -> FileCategory.TEXT
             else -> FileCategory.BINARY
         }
     }
@@ -180,6 +208,24 @@ object FileTypeClassifier {
         FileCategory.SQLITE -> ViewerType.SQLITE
         FileCategory.FONT -> ViewerType.FONT
         FileCategory.FOLDER, FileCategory.ARCHIVE, FileCategory.TORRENT, FileCategory.BINARY -> ViewerType.HEX
+    }
+
+    fun resolveExternalViewerType(
+        fileName: String,
+        mimeHint: String? = null,
+        isTextualProbe: () -> Boolean = { false }
+    ): ViewerType? {
+        return when (classify(fileName, isDirectory = false, mimeHint = mimeHint)) {
+            FileCategory.IMAGE -> ViewerType.IMAGE
+            FileCategory.VIDEO -> ViewerType.VIDEO
+            FileCategory.AUDIO -> ViewerType.AUDIO
+            FileCategory.PDF -> ViewerType.PDF
+            FileCategory.TEXT, FileCategory.CODE, FileCategory.MARKDOWN, FileCategory.HTML -> ViewerType.TEXT
+            FileCategory.SQLITE -> ViewerType.SQLITE
+            FileCategory.FONT -> ViewerType.FONT
+            FileCategory.BINARY -> if (isTextualProbe()) ViewerType.TEXT else null
+            FileCategory.FOLDER, FileCategory.ARCHIVE, FileCategory.TORRENT, FileCategory.APK -> null
+        }
     }
 
     fun looksTextual(bytes: ByteArray): Boolean {

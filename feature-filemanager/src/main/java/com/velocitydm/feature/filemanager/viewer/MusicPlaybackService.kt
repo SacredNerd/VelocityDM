@@ -426,6 +426,7 @@ class MusicPlaybackController private constructor(private val appContext: Contex
         startPositionMs: Int = 0,
         autoPlay: Boolean = true
     ) {
+        VideoPlaybackNotificationBridge.clear(appContext)
         val item = _state.value.items.getOrNull(index) ?: return
         positionJob?.cancel()
         metadataJob?.cancel()

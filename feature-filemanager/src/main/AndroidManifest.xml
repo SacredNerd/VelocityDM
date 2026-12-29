@@ -4,13 +4,99 @@
     <application>
         <activity
             android:name=".viewer.FileViewerActivity"
-            android:configChanges="orientation|screenSize|screenLayout|keyboardHidden"
-            android:exported="false"
+            android:configChanges="orientation|screenSize|smallestScreenSize|screenLayout|keyboardHidden"
+            android:exported="true"
+            android:label="Velocity"
             android:launchMode="singleTop"
-            android:theme="@style/Theme.VelocityDM" />
+            android:supportsPictureInPicture="true"
+            android:theme="@style/Theme.VelocityDM">
+
+            <intent-filter>
+                <action android:name="android.intent.action.VIEW" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <data android:scheme="content" />
+                <data android:scheme="file" />
+                <data android:mimeType="video/*" />
+                <data android:mimeType="audio/*" />
+                <data android:mimeType="image/*" />
+                <data android:mimeType="application/pdf" />
+                <data android:mimeType="text/*" />
+                <data android:mimeType="application/json" />
+                <data android:mimeType="application/xml" />
+                <data android:mimeType="application/xhtml+xml" />
+                <data android:mimeType="application/javascript" />
+                <data android:mimeType="application/x-javascript" />
+                <data android:mimeType="application/yaml" />
+                <data android:mimeType="application/x-yaml" />
+                <data android:mimeType="application/toml" />
+                <data android:mimeType="application/sql" />
+                <data android:mimeType="application/x-subrip" />
+                <data android:mimeType="application/ttml+xml" />
+                <data android:mimeType="font/ttf" />
+                <data android:mimeType="font/otf" />
+                <data android:mimeType="application/font-ttf" />
+                <data android:mimeType="application/font-otf" />
+                <data android:mimeType="application/x-font-ttf" />
+                <data android:mimeType="application/x-font-otf" />
+                <data android:mimeType="application/x-sqlite3" />
+                <data android:mimeType="application/vnd.sqlite3" />
+            </intent-filter>
+
+            <intent-filter>
+                <action android:name="android.intent.action.VIEW" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <data android:scheme="content" />
+                <data android:host="*" />
+                <data android:mimeType="application/octet-stream" />
+                <data android:mimeType="*/*" />
+                <data android:pathPattern=".*\.mkv" />
+                <data android:pathPattern=".*\.mp4" />
+                <data android:pathPattern=".*\.webm" />
+                <data android:pathPattern=".*\.avi" />
+                <data android:pathPattern=".*\.mov" />
+                <data android:pathPattern=".*\.mp3" />
+                <data android:pathPattern=".*\.flac" />
+                <data android:pathPattern=".*\.opus" />
+                <data android:pathPattern=".*\.ogg" />
+                <data android:pathPattern=".*\.m4a" />
+                <data android:pathPattern=".*\.wav" />
+                <data android:pathPattern=".*\.jpg" />
+                <data android:pathPattern=".*\.jpeg" />
+                <data android:pathPattern=".*\.png" />
+                <data android:pathPattern=".*\.webp" />
+                <data android:pathPattern=".*\.gif" />
+                <data android:pathPattern=".*\.pdf" />
+                <data android:pathPattern=".*\.srt" />
+                <data android:pathPattern=".*\.vtt" />
+                <data android:pathPattern=".*\.ass" />
+                <data android:pathPattern=".*\.md" />
+                <data android:pathPattern=".*\.json" />
+                <data android:pathPattern=".*\.xml" />
+                <data android:pathPattern=".*\.yaml" />
+                <data android:pathPattern=".*\.yml" />
+                <data android:pathPattern=".*\.log" />
+                <data android:pathPattern=".*\.conf" />
+                <data android:pathPattern=".*\.ini" />
+                <data android:pathPattern=".*\.sh" />
+                <data android:pathPattern=".*\.py" />
+                <data android:pathPattern=".*\.kt" />
+                <data android:pathPattern=".*\.java" />
+                <data android:pathPattern=".*\.js" />
+                <data android:pathPattern=".*\.ttf" />
+                <data android:pathPattern=".*\.otf" />
+                <data android:pathPattern=".*\.db" />
+                <data android:pathPattern=".*\.sqlite" />
+                <data android:pathPattern=".*\.sqlite3" />
+            </intent-filter>
+        </activity>
 
         <service
             android:name=".viewer.MusicPlaybackService"
+            android:exported="false"
+            android:foregroundServiceType="mediaPlayback" />
+
+        <service
+            android:name=".viewer.VideoPlaybackService"
             android:exported="false"
             android:foregroundServiceType="mediaPlayback" />
     </application>

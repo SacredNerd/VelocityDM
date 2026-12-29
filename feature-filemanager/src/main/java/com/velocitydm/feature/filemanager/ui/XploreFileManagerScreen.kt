@@ -1,12 +1,14 @@
 package com.velocitydm.feature.filemanager.ui
 
 import android.Manifest
+import android.app.Activity
 import android.content.Intent
 import android.net.Uri
 import android.os.Build
 import android.provider.Settings
 import android.widget.Toast
 import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.IntentSenderRequest
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.background
@@ -85,6 +87,7 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.velocitydm.core.storage.export.SafDocumentUtils
 import com.velocitydm.core.storage.prefs.FileSortMode
 import com.velocitydm.core.ui.components.NeoPopBadge
 import com.velocitydm.core.ui.components.NeoPopButton
@@ -92,6 +95,7 @@ import com.velocitydm.core.ui.theme.NeoPopTypography
 import com.velocitydm.core.ui.theme.ObsidianColors
 import com.velocitydm.feature.filemanager.model.FileNodeLocation
 import com.velocitydm.feature.filemanager.model.TreeNode
+import com.velocitydm.feature.filemanager.viewer.ApkSplitInstaller
 import com.velocitydm.feature.filemanager.viewer.FileViewerActivity
 
 @Composable
@@ -118,6 +122,7 @@ fun XploreFileManagerScreen(
     val propertiesState by viewModel.propertiesSheet.collectAsStateWithLifecycle()
     val pinnedFolders by viewModel.pinnedFolders.collectAsStateWithLifecycle()
     val diskMapState by viewModel.diskMapSheet.collectAsStateWithLifecycle()
+    val safGrantPrompt by viewModel.safGrantPrompt.collectAsStateWithLifecycle()
     val trashEntries by viewModel.trashEntries.collectAsStateWithLifecycle()
     val showTrashDialog by viewModel.showTrashDialog.collectAsStateWithLifecycle()
 
@@ -133,6 +138,18 @@ fun XploreFileManagerScreen(
         viewModel.refreshAll()
     }
 
+    val safFolderLauncher = rememberLauncherForActivityResult(
+        SafDocumentUtils.OpenDocumentTreeWithHint()
+    ) { uri ->
+        viewModel.onSafFolderGranted(uri)
+    }
+
+    val mediaStoreApprovalLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.StartIntentSenderForResult()
+    ) { result ->
+        viewModel.onMediaStoreApprovalResult(result.resultCode == Activity.RESULT_OK)
+    }
+
     // Refresh tree when returning from All-Files permission settings or external viewer
     DisposableEffect(lifecycleOwner) {
         val observer = LifecycleEventObserver { _, event ->
@@ -144,8 +161,37 @@ fun XploreFileManagerScreen(
         onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
     }
 
+    var requestedMediaPermsOnce by remember { mutableStateOf(false) }
+
     LaunchedEffect(isVisible) {
         if (isVisible) {
+            if (!requestedMediaPermsOnce) {
+                requestedMediaPermsOnce = true
+                val hasAllFiles = Build.VERSION.SDK_INT >= Build.VERSION_CODES.R &&
+                    android.os.Environment.isExternalStorageManager()
+                if (!hasAllFiles) {
+                    val perms = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                        arrayOf(
+                            Manifest.permission.READ_MEDIA_VIDEO,
+                            Manifest.permission.READ_MEDIA_AUDIO,
+                            Manifest.permission.READ_MEDIA_IMAGES
+                        )
+                    } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+                        arrayOf(Manifest.permission.READ_EXTERNAL_STORAGE)
+                    } else {
+                        emptyArray()
+                    }
+                    val missing = perms.filter {
+                        androidx.core.content.ContextCompat.checkSelfPermission(
+                            context,
+                            it
+                        ) != android.content.pm.PackageManager.PERMISSION_GRANTED
+                    }
+                    if (missing.isNotEmpty()) {
+                        legacyStoragePermLauncher.launch(missing.toTypedArray())
+                    }
+                }
+            }
             viewModel.refreshAll()
         }
     }
@@ -165,6 +211,19 @@ fun XploreFileManagerScreen(
                         initialIndex = ev.initialIndex
                     )
                 }
+                is FileManagerEvent.InstallApk -> {
+                    ApkSplitInstaller.installSingleApkFromUri(
+                        context = context,
+                        uriString = ev.uriString,
+                        fileName = ev.fileName
+                    ).onFailure { err ->
+                        Toast.makeText(
+                            context,
+                            err.localizedMessage ?: "Unable to open installer for ${ev.fileName}",
+                            Toast.LENGTH_SHORT
+                        ).show()
+                    }
+                }
                 FileManagerEvent.RequestAllFilesPermission -> {
                     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
                         val intent = runCatching {
@@ -174,7 +233,9 @@ fun XploreFileManagerScreen(
                         }.getOrElse {
                             Intent(Settings.ACTION_MANAGE_ALL_FILES_ACCESS_PERMISSION)
                         }
-                        allFilesLauncher.launch(intent)
+                        runCatching { allFilesLauncher.launch(intent) }.onFailure {
+                            allFilesLauncher.launch(Intent(Settings.ACTION_MANAGE_ALL_FILES_ACCESS_PERMISSION))
+                        }
                     } else {
                         legacyStoragePermLauncher.launch(
                             arrayOf(
@@ -183,6 +244,14 @@ fun XploreFileManagerScreen(
                             )
                         )
                     }
+                }
+                is FileManagerEvent.RequestSafFolderAccess -> {
+                    safFolderLauncher.launch(ev.initialUriHint)
+                }
+                is FileManagerEvent.RequestMediaStoreApproval -> {
+                    mediaStoreApprovalLauncher.launch(
+                        IntentSenderRequest.Builder(ev.intentSender).build()
+                    )
                 }
             }
         }
@@ -634,13 +703,17 @@ fun XploreFileManagerScreen(
 
     // --- Dialogs & Compact Context Sheet ---
     contextMenuPair?.let { (paneIdx, node) ->
-        val isLocalDir = node.isDirectory && node.location is FileNodeLocation.LocalFile
+        val isBrowsableDir = node.isDirectory && (
+            node.location is FileNodeLocation.LocalFile ||
+                node.location is FileNodeLocation.SafNode
+            )
+        val canPinDir = isBrowsableDir && viewModel.resolveLocalPathForPin(node) != null
         val supportsHide = node.location is FileNodeLocation.LocalFile ||
             node.location is FileNodeLocation.MediaStoreItem ||
             node.location is FileNodeLocation.SafNode
         NodeContextSheet(
             node = node,
-            isPinned = isLocalDir && viewModel.isFolderPinned(node),
+            isPinned = canPinDir && viewModel.isFolderPinned(node),
             onDismiss = viewModel::dismissContextMenu,
             onOpenWithExternal = { viewModel.openWithExternal(node) },
             onCopy = { viewModel.stageTransfer(paneIdx, listOf(node), isMove = false) },
@@ -650,8 +723,8 @@ fun XploreFileManagerScreen(
             onToggleHidden = if (supportsHide) ({ viewModel.toggleHidden(node) }) else null,
             onShare = { viewModel.shareNodes(listOf(node)) },
             onProperties = { viewModel.openProperties(node) },
-            onTogglePin = if (isLocalDir) ({ viewModel.togglePinFolder(node) }) else null,
-            onDiskMap = if (isLocalDir) ({ viewModel.openDiskMap(node) }) else null,
+            onTogglePin = if (canPinDir) ({ viewModel.togglePinFolder(node) }) else null,
+            onDiskMap = if (isBrowsableDir) ({ viewModel.openDiskMap(node) }) else null,
             onDelete = { viewModel.requestDelete(listOf(node)) }
         )
     }
@@ -712,6 +785,14 @@ fun XploreFileManagerScreen(
             targets = targets,
             onDismiss = viewModel::dismissDeleteConfirm,
             onConfirm = { permanent -> viewModel.confirmDelete(permanent) }
+        )
+    }
+
+    safGrantPrompt?.let { prompt ->
+        SafGrantPromptDialog(
+            state = prompt,
+            onDismiss = viewModel::dismissSafGrantPrompt,
+            onGrantAccess = viewModel::confirmSafGrantPrompt
         )
     }
 
