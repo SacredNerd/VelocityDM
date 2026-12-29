@@ -35,14 +35,14 @@ val hasReleaseSigning = releaseStoreFile != null &&
 
 android {
     namespace = "com.velocitydm.app"
-    compileSdk = 34
+    compileSdk = 36
 
     defaultConfig {
         applicationId = "com.velocitydm.app"
         minSdk = 26
-        targetSdk = 34
-        versionCode = 1
-        versionName = "1.0.0"
+        targetSdk = 36
+        versionCode = 2
+        versionName = "1.1.0"
     }
 
     flavorDimensions += "distribution"

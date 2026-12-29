@@ -107,6 +107,22 @@ class NotificationOpenActivity : ComponentActivity() {
                         }
                     }
                 }
+                DownloadNotificationContract.ACTION_OPEN_IN_BROWSER -> {
+                    val targetUrl = entity?.url
+                    if (!targetUrl.isNullOrBlank() &&
+                        (targetUrl.startsWith("http://", ignoreCase = true) ||
+                            targetUrl.startsWith("https://", ignoreCase = true))
+                    ) {
+                        MainActivity.openUrlInBrowser(this@NotificationOpenActivity, targetUrl)
+                        notificationManager.dismissForDownload(downloadId)
+                    } else {
+                        Toast.makeText(
+                            this@NotificationOpenActivity,
+                            "Browser URL unavailable",
+                            Toast.LENGTH_SHORT
+                        ).show()
+                    }
+                }
             }
             if (!isFinishing && !isDestroyed) {
                 finish()

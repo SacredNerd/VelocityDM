@@ -57,3 +57,7 @@
 -dontwarn org.conscrypt.**
 -dontwarn org.bouncycastle.**
 -dontwarn org.openjsse.**
+
+# aria2c native wrapper (references YoutubeDLException from compileOnly library)
+-keep class com.yausername.aria2c.** { *; }
+-dontwarn com.yausername.youtubedl_android.YoutubeDLException

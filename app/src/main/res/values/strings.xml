@@ -1,3 +1,4 @@
 <resources>
     <string name="app_name">Velocity</string>
+    <string name="process_text_download_label">Download with Velocity</string>
 </resources>

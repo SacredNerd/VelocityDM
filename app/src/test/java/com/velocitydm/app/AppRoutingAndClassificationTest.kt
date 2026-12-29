@@ -310,12 +310,128 @@ class AppRoutingAndClassificationTest {
             resolveDownloadOpenRoute(FileTypeClassifier.classify("song.mp3", false), looksLikeDir = false)
         )
         assertEquals(
+            DownloadOpenRoute.APK_INSTALL,
+            resolveDownloadOpenRoute(FileTypeClassifier.classify("app.apk", false), looksLikeDir = false, fileName = "app.apk")
+        )
+        assertEquals(
             DownloadOpenRoute.IN_APP_VIEWER,
-            resolveDownloadOpenRoute(FileTypeClassifier.classify("app.apk", false), looksLikeDir = false)
+            resolveDownloadOpenRoute(FileTypeClassifier.classify("bundle.apks", false), looksLikeDir = false, fileName = "bundle.apks")
+        )
+        assertEquals(
+            DownloadOpenRoute.IN_APP_VIEWER,
+            resolveDownloadOpenRoute(FileTypeClassifier.classify("game.xapk", false), looksLikeDir = false, fileName = "game.xapk")
         )
         assertEquals(
             DownloadOpenRoute.IN_APP_VIEWER,
             resolveDownloadOpenRoute(FileTypeClassifier.classify("doc.pdf", false), looksLikeDir = false)
+        )
+    }
+
+    @Test
+    fun `resolveIntentUrl handles ACTION_PROCESS_TEXT and rejects non-url selections`() {
+        assertEquals(
+            "https://example.com/archive.zip",
+            resolveIntentUrl(
+                action = Intent.ACTION_PROCESS_TEXT,
+                extraUrl = null,
+                extraText = null,
+                clipText = null,
+                dataString = null,
+                processText = "Grab https://example.com/archive.zip."
+            )
+        )
+        assertEquals(
+            "magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567",
+            resolveIntentUrl(
+                action = Intent.ACTION_PROCESS_TEXT,
+                extraUrl = null,
+                extraText = null,
+                clipText = null,
+                dataString = null,
+                processText = "magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567"
+            )
+        )
+        assertNull(
+            resolveIntentUrl(
+                action = Intent.ACTION_PROCESS_TEXT,
+                extraUrl = null,
+                extraText = null,
+                clipText = null,
+                dataString = null,
+                processText = "just some highlighted words"
+            )
+        )
+    }
+
+    @Test
+    fun `ClipboardPromptTracker deduplicates timestamps and already handled URLs`() {
+        val tracker = ClipboardPromptTracker()
+        var clipReads = 0
+
+        // First unseen timestamp extracts normalized URL
+        val first = tracker.evaluate(timestamp = 100L) {
+            clipReads += 1
+            "Check https://cdn.example.com/ubuntu.iso!"
+        }
+        assertEquals("https://cdn.example.com/ubuntu.iso", first)
+        assertEquals(1, clipReads)
+
+        // Same timestamp does not re-read clipboard (prevents Android 12+ paste toast spam)
+        val sameTs = tracker.evaluate(timestamp = 100L) {
+            clipReads += 1
+            "https://cdn.example.com/other.iso"
+        }
+        assertNull(sameTs)
+        assertEquals(1, clipReads)
+
+        // New timestamp with identical URL still suppresses duplicate prompt
+        val sameUrl = tracker.evaluate(timestamp = 200L) {
+            clipReads += 1
+            "https://cdn.example.com/ubuntu.iso"
+        }
+        assertNull(sameUrl)
+        assertEquals(2, clipReads)
+
+        // New timestamp with new URL triggers prompt
+        val nextUrl = tracker.evaluate(timestamp = 300L) {
+            clipReads += 1
+            "https://cdn.example.com/fedora.iso"
+        }
+        assertEquals("https://cdn.example.com/fedora.iso", nextUrl)
+        assertEquals(3, clipReads)
+    }
+
+    @Test
+    fun `isWebpageErrorMessage matches HTML and webpage failure messages only`() {
+        assertTrue(com.velocitydm.engine.aria2.isWebpageErrorMessage("Server returned an HTML page instead of the file — refresh the download link"))
+        assertTrue(com.velocitydm.engine.aria2.isWebpageErrorMessage("Unexpected text/html response"))
+        assertFalse(com.velocitydm.engine.aria2.isWebpageErrorMessage("HTTP 404 — Not Found"))
+        assertFalse(com.velocitydm.engine.aria2.isWebpageErrorMessage(null))
+    }
+
+    @Test
+    fun `shouldAutoUpdateExistingDownload auto-updates ERROR entries for real files only`() {
+        val errEntity = com.velocitydm.core.storage.db.DownloadEntity(
+            id = "e1",
+            url = "https://example.com/page",
+            fileName = "Cosmic.Samson.mkv",
+            status = com.velocitydm.core.storage.model.DownloadStatus.ERROR,
+            errorMessage = "Server returned an HTML page instead of the file"
+        )
+        assertTrue(shouldAutoUpdateExistingDownload(errEntity, isWebPageResponse = false))
+        assertFalse(shouldAutoUpdateExistingDownload(errEntity, isWebPageResponse = true))
+
+        assertFalse(
+            shouldAutoUpdateExistingDownload(
+                errEntity.copy(status = com.velocitydm.core.storage.model.DownloadStatus.COMPLETED),
+                isWebPageResponse = false
+            )
+        )
+        assertFalse(
+            shouldAutoUpdateExistingDownload(
+                errEntity.copy(status = com.velocitydm.core.storage.model.DownloadStatus.PAUSED),
+                isWebPageResponse = false
+            )
         )
     }
 }

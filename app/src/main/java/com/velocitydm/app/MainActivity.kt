@@ -11,6 +11,7 @@ import android.net.Uri
 import android.graphics.Bitmap
 import android.os.Build
 import android.os.Bundle
+import android.os.Environment
 import android.provider.Settings
 import android.text.format.DateUtils
 import android.os.VibrationEffect
@@ -23,6 +24,7 @@ import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
+import com.velocitydm.core.storage.export.SafDocumentUtils
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.animateContentSize
@@ -66,7 +68,6 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
-import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.pager.HorizontalPager
 import androidx.compose.foundation.pager.rememberPagerState
 import androidx.compose.foundation.rememberScrollState
@@ -361,6 +362,9 @@ private fun VelocityAppShell(
     var batteryOptGranted by remember {
         mutableStateOf(BatteryOptimizationHelper.isIgnoringBatteryOptimizations(context))
     }
+    var allFilesGranted by remember {
+        mutableStateOf(hasAllFilesAccessPermission(context))
+    }
     var currentDownloadsPage by remember { mutableIntStateOf(0) }
     val uiScope = rememberCoroutineScope()
 
@@ -369,6 +373,7 @@ private fun VelocityAppShell(
             if (event == Lifecycle.Event.ON_RESUME) {
                 viewModel.syncDeletedDownloads()
                 batteryOptGranted = BatteryOptimizationHelper.isIgnoringBatteryOptimizations(context)
+                allFilesGranted = hasAllFilesAccessPermission(context)
             }
         }
         lifecycleOwner.lifecycle.addObserver(observer)
@@ -613,6 +618,10 @@ private fun VelocityAppShell(
                         batteryOptGranted = batteryOptGranted,
                         onRequestBatteryOptimization = {
                             BatteryOptimizationHelper.launchBatteryOptimizationRequest(context)
+                        },
+                        allFilesGranted = allFilesGranted,
+                        onRequestAllFilesAccess = {
+                            launchAllFilesAccessSettings(context)
                         },
                         trashEntries = trashEntries,
                         onRefreshTrash = viewModel::refreshTrashEntries,
@@ -1066,14 +1075,14 @@ private fun DownloadsScreen(
             } else {
                 LazyColumn(
                     modifier = Modifier.fillMaxSize(),
-                    contentPadding = PaddingValues(bottom = 84.dp)
+                    contentPadding = PaddingValues(bottom = 84.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
-                    itemsIndexed(pageItems, key = { _, item -> item.id }) { idx, item ->
+                    items(pageItems, key = { it.id }) { item ->
                         val isDeleted = item.status == DownloadStatus.COMPLETED && deletedDownloadIds.contains(item.id)
-                        Column(modifier = Modifier.animateItem()) {
+                        Box(modifier = Modifier.animateItem()) {
                             DownloadItemCard(
                                 item = item,
-                                rowIndex = idx,
                                 isDeleted = isDeleted,
                                 isExtracting = extractingIds.contains(item.id),
                                 defaultDeleteFromStorage = settings.deleteFileFromStorageOnRemove,
@@ -1101,10 +1110,6 @@ private fun DownloadsScreen(
                                         (item.headersJson?.contains("\"__bt_sequential\"") != true && settings.torrentSequentialDownload)
                                     currentSeq to { onToggleTorrentSequential(item, !currentSeq) }
                                 } else null
-                            )
-                            HorizontalDivider(
-                                color = ObsidianColors.HairlineBorder.copy(alpha = 0.55f),
-                                thickness = 0.5.dp
                             )
                         }
                     }
@@ -1222,7 +1227,6 @@ private fun MiniMusicPlayerStrip(
 @Composable
 private fun DownloadItemCard(
     item: DownloadEntity,
-    rowIndex: Int,
     isDeleted: Boolean,
     isExtracting: Boolean,
     defaultDeleteFromStorage: Boolean,
@@ -1338,10 +1342,19 @@ private fun DownloadItemCard(
         label = "swipe_trash_scale"
     )
     val cardShape = RoundedCornerShape(12.dp)
+    val cardBorderColor = when {
+        thresholdReached || deleteArmed -> ObsidianColors.CoralRed.copy(alpha = 0.75f)
+        item.status == DownloadStatus.ERROR -> ObsidianColors.CoralRed.copy(alpha = 0.55f)
+        item.status == DownloadStatus.ACTIVE || item.status == DownloadStatus.EXTRACTING ->
+            ObsidianColors.ElectricMint.copy(alpha = 0.30f)
+        else -> ObsidianColors.HairlineBorder
+    }
 
     Box(
         modifier = modifier
             .fillMaxWidth()
+            .clip(cardShape)
+            .border(1.dp, cardBorderColor, cardShape)
             .then(
                 if (swipeEnabled) {
                     Modifier.pointerInput(item.id, isCompleted) {
@@ -1456,7 +1469,8 @@ private fun DownloadItemCard(
             Box(
                 modifier = Modifier
                     .matchParentSize()
-                    .background(ObsidianColors.CoralRed.copy(alpha = 0.08f + 0.18f * revealFraction))
+                    .clip(cardShape)
+                    .background(ObsidianColors.CoralRed.copy(alpha = 0.08f + 0.18f * revealFraction), cardShape)
                     .padding(horizontal = 18.dp),
                 contentAlignment = if (isCompleted) Alignment.CenterEnd else Alignment.CenterStart
             ) {
@@ -1508,20 +1522,20 @@ private fun DownloadItemCard(
         val typeVisual = remember(item.fileName, item.sourceType, item.finalUri) {
             fileTypeVisual(item.fileName, item.sourceType, item.finalUri)
         }
-        val baseRowBg = if (rowIndex % 2 == 0) ObsidianColors.ElevatedCard else ObsidianColors.Background
         val rowBg = when {
             thresholdReached || deleteArmed -> ObsidianColors.CoralRed.copy(alpha = 0.14f)
             item.status == DownloadStatus.ERROR -> ObsidianColors.CoralRed.copy(alpha = 0.08f)
-            else -> baseRowBg
+            else -> ObsidianColors.ElevatedCard
         }
 
         Box(
             modifier = Modifier
                 .fillMaxWidth()
                 .graphicsLayer { translationX = currentOffset }
-                .background(rowBg)
+                .clip(cardShape)
+                .background(rowBg, cardShape)
                 .then(if (isCompleted && !isDeleted) Modifier.clickable { onOpenFile() } else Modifier)
-                .padding(horizontal = 10.dp, vertical = 8.dp)
+                .padding(horizontal = 12.dp, vertical = 10.dp)
         ) {
             Column(
                 modifier = Modifier
@@ -2564,6 +2578,8 @@ private fun ControlScreen(
     onUpdateYtDlp: () -> Unit,
     batteryOptGranted: Boolean = false,
     onRequestBatteryOptimization: () -> Unit = {},
+    allFilesGranted: Boolean = false,
+    onRequestAllFilesAccess: () -> Unit = {},
     trashEntries: List<TrashEntry> = emptyList(),
     onRefreshTrash: () -> Unit = {},
     onRestoreTrash: (String) -> Unit = {},
@@ -2571,7 +2587,7 @@ private fun ControlScreen(
     onEmptyTrash: () -> Unit = {}
 ) {
     val safLauncher = rememberLauncherForActivityResult(
-        ActivityResultContracts.OpenDocumentTree()
+        SafDocumentUtils.OpenDocumentTreeWithHint()
     ) { uri ->
         if (uri != null) onSelectSafUri(uri)
     }
@@ -3085,6 +3101,29 @@ private fun ControlScreen(
                 modifier = Modifier.fillMaxWidth(),
                 verticalArrangement = Arrangement.spacedBy(12.dp)
             ) {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                    SettingsRowHeader(
+                        icon = Icons.Default.Storage,
+                        accentColor = if (allFilesGranted) ObsidianColors.ElectricMint else ObsidianColors.NeoGold,
+                        title = "All Files Access",
+                        subtitle = if (allFilesGranted) {
+                            "Allowed — full visibility in Download/, Download/Velocity & Internal Storage"
+                        } else {
+                            "Allow to view & manage all existing files in Download/ and Internal Storage"
+                        }
+                    ) {
+                        SettingsActionPill(
+                            text = if (allFilesGranted) "ALLOWED" else "ALLOW",
+                            accentColor = if (allFilesGranted) ObsidianColors.ElectricMint else ObsidianColors.NeoGold,
+                            textColor = ObsidianColors.Background,
+                            filled = !allFilesGranted,
+                            onClick = onRequestAllFilesAccess
+                        )
+                    }
+
+                    SettingsHairlineDivider()
+                }
+
                 SettingsRowHeader(
                     icon = Icons.Default.FolderOpen,
                     accentColor = ObsidianColors.OffWhite,
@@ -3109,7 +3148,12 @@ private fun ControlScreen(
                             accentColor = ObsidianColors.PureWhite,
                             textColor = ObsidianColors.Background,
                             filled = true,
-                            onClick = { safLauncher.launch(null) }
+                            onClick = {
+                                val hint = settings.safTreeUri?.let {
+                                    runCatching { Uri.parse(it) }.getOrNull()
+                                } ?: SafDocumentUtils.defaultVelocityInitialUri()
+                                safLauncher.launch(hint)
+                            }
                         )
                     }
                 }
@@ -4355,5 +4399,39 @@ private fun TorrentFilesDialog(
                 }
             }
         }
+    }
+}
+
+private fun hasAllFilesAccessPermission(context: Context): Boolean {
+    return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+        Environment.isExternalStorageManager()
+    } else {
+        androidx.core.content.ContextCompat.checkSelfPermission(
+            context,
+            Manifest.permission.READ_EXTERNAL_STORAGE
+        ) == PackageManager.PERMISSION_GRANTED
+    }
+}
+
+private fun launchAllFilesAccessSettings(context: Context) {
+    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+        val intent = runCatching {
+            Intent(Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION).apply {
+                data = Uri.parse("package:${context.packageName}")
+            }
+        }.getOrElse {
+            Intent(Settings.ACTION_MANAGE_ALL_FILES_ACCESS_PERMISSION)
+        }
+        runCatching { context.startActivity(intent) }.onFailure {
+            runCatching {
+                context.startActivity(Intent(Settings.ACTION_MANAGE_ALL_FILES_ACCESS_PERMISSION))
+            }
+        }
+    } else {
+        val appDetails = Intent(
+            Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+            Uri.parse("package:${context.packageName}")
+        )
+        runCatching { context.startActivity(appDetails) }
     }
 }

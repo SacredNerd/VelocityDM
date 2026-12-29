@@ -9,6 +9,7 @@ import com.velocitydm.core.storage.model.DownloadSourceType
 import com.velocitydm.engine.aria2.DownloadActionIntentFactory
 import com.velocitydm.engine.aria2.DownloadCoordinator
 import com.velocitydm.engine.aria2.DownloadNotificationContract
+import com.velocitydm.engine.aria2.HlsStreamDownloader
 import com.velocitydm.engine.aria2.SocialDownloadControl
 import com.velocitydm.engine.ytdlp.YtDlpExtractor
 import dagger.Binds
@@ -30,6 +31,9 @@ class AppDownloadActionIntentFactory @Inject constructor() : DownloadActionInten
     override val smallNotificationIconRes: Int
         get() = R.drawable.ic_stat_velocity
 
+    override val errorNotificationIconRes: Int
+        get() = R.drawable.ic_stat_velocity_error
+
     override fun createActionPendingIntent(
         context: Context,
         action: String,
@@ -38,7 +42,8 @@ class AppDownloadActionIntentFactory @Inject constructor() : DownloadActionInten
     ): PendingIntent {
         return when (action) {
             DownloadNotificationContract.ACTION_OPEN_FILE,
-            DownloadNotificationContract.ACTION_OPEN_FOLDER -> {
+            DownloadNotificationContract.ACTION_OPEN_FOLDER,
+            DownloadNotificationContract.ACTION_OPEN_IN_BROWSER -> {
                 val intent = Intent(context, NotificationOpenActivity::class.java).apply {
                     this.action = action
                     putExtra(DownloadNotificationContract.EXTRA_DOWNLOAD_ID, downloadId)
@@ -110,14 +115,24 @@ class AppStreamDownloadHandler @Inject constructor(
 
 @Singleton
 class AppSocialDownloadControl @Inject constructor(
-    private val ytDlpExtractor: YtDlpExtractor
+    private val ytDlpExtractor: YtDlpExtractor,
+    private val hlsStreamDownloader: HlsStreamDownloader
 ) : SocialDownloadControl {
     override fun resumeSocial(entity: DownloadEntity) {
-        ytDlpExtractor.retryEntity(entity)
+        val isHls = entity.url.substringBefore('#').substringBefore('?').lowercase().endsWith(".m3u8")
+        if (isHls) {
+            hlsStreamDownloader.resumeEntity(entity)
+        } else {
+            ytDlpExtractor.retryEntity(entity)
+        }
     }
 
     override suspend fun cancelSocial(id: String) {
-        ytDlpExtractor.cancel(id)
+        if (hlsStreamDownloader.isSessionActive(id)) {
+            hlsStreamDownloader.cancel(id)
+        } else {
+            ytDlpExtractor.cancel(id)
+        }
     }
 }
 

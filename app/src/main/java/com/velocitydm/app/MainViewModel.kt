@@ -1,5 +1,7 @@
 package com.velocitydm.app
 
+import android.content.ClipDescription
+import android.content.ClipboardManager
 import android.content.Context
 import android.net.Uri
 import androidx.lifecycle.ViewModel
@@ -21,6 +23,7 @@ import com.velocitydm.core.storage.prefs.VelocitySettings
 import com.velocitydm.engine.aria2.BatchDownloadRequest
 import com.velocitydm.engine.aria2.DownloadCoordinator
 import com.velocitydm.engine.aria2.DownloadScheduleManager
+import com.velocitydm.engine.aria2.HlsStreamDownloader
 import com.velocitydm.engine.aria2.TorrentFileInfo
 import com.velocitydm.engine.netmerge.NetMergeSnapshot
 import com.velocitydm.engine.netmerge.NetworkMonitor
@@ -32,6 +35,7 @@ import com.velocitydm.feature.browser.UBlockFilterRepository
 import com.velocitydm.feature.filemanager.data.FileTypeClassifier
 import com.velocitydm.feature.filemanager.model.FileCategory
 import com.velocitydm.feature.filemanager.model.ViewerType
+import com.velocitydm.feature.filemanager.viewer.ApkSplitInstaller
 import com.velocitydm.feature.filemanager.viewer.FileViewerActivity
 import com.velocitydm.feature.filemanager.viewer.ViewerPayloadItem
 import dagger.hilt.android.lifecycle.HiltViewModel
@@ -65,6 +69,28 @@ internal data class BatchCapturePlan(
     val normalRequests: List<BatchDownloadRequest>
 )
 
+/**
+ * Deduplicates foreground clipboard checks by clip timestamp and resolved URL
+ * so Android 12+ paste indicators and UI prompts fire only for unseen copied links.
+ */
+internal class ClipboardPromptTracker {
+    private var lastCheckedTimestamp: Long = -1L
+    private var lastHandledUrl: String? = null
+
+    fun evaluate(timestamp: Long, readClipText: () -> String?): String? {
+        if (timestamp > 0L && timestamp == lastCheckedTimestamp) {
+            return null
+        }
+        lastCheckedTimestamp = timestamp
+        val extracted = extractUrlFromSharedText(readClipText()) ?: return null
+        if (extracted == lastHandledUrl) {
+            return null
+        }
+        lastHandledUrl = extracted
+        return extracted
+    }
+}
+
 @HiltViewModel
 class MainViewModel @Inject constructor(
     @ApplicationContext private val appContext: Context,
@@ -73,6 +99,7 @@ class MainViewModel @Inject constructor(
     private val settingsRepository: SettingsRepository,
     private val networkMonitor: NetworkMonitor,
     private val ytDlpExtractor: YtDlpExtractor,
+    private val hlsStreamDownloader: HlsStreamDownloader,
     private val storageExporter: StorageExporter,
     private val trashRepository: TrashRepository,
     private val zipExtractor: ZipExtractor,
@@ -109,6 +136,10 @@ class MainViewModel @Inject constructor(
 
     private val _uiMessages = MutableSharedFlow<String>(extraBufferCapacity = 8)
     val uiMessages: SharedFlow<String> = _uiMessages.asSharedFlow()
+
+    private val clipboardTracker = ClipboardPromptTracker()
+    private val _clipboardPromptUrl = MutableStateFlow<String?>(null)
+    val clipboardPromptUrl: StateFlow<String?> = _clipboardPromptUrl.asStateFlow()
 
     init {
         networkMonitor.startMonitoring()
@@ -177,13 +208,12 @@ class MainViewModel @Inject constructor(
             }
             if (targets.isEmpty()) return@launch
             targets.forEach { item ->
-                val isHlsOrDash = item.url.substringBefore('#').substringBefore('?').lowercase().let {
-                    it.endsWith(".m3u8") || it.endsWith(".mpd")
-                }
-                if (item.sourceType == DownloadSourceType.SOCIAL_MEDIA || isHlsOrDash) {
-                    ytDlpExtractor.retryEntity(item)
-                } else {
-                    downloadCoordinator.resume(item)
+                val cleanPath = item.url.substringBefore('#').substringBefore('?').lowercase()
+                when {
+                    cleanPath.endsWith(".m3u8") -> hlsStreamDownloader.resumeEntity(item)
+                    item.sourceType == DownloadSourceType.SOCIAL_MEDIA || cleanPath.endsWith(".mpd") ->
+                        ytDlpExtractor.retryEntity(item)
+                    else -> downloadCoordinator.resume(item)
                 }
             }
             _uiMessages.tryEmit("Resumed ${targets.size} download${if (targets.size == 1) "" else "s"}")
@@ -192,13 +222,12 @@ class MainViewModel @Inject constructor(
 
     fun resume(entity: DownloadEntity) {
         viewModelScope.launch {
-            val isHlsOrDash = entity.url.substringBefore('#').substringBefore('?').lowercase().let {
-                it.endsWith(".m3u8") || it.endsWith(".mpd")
-            }
-            if (entity.sourceType == DownloadSourceType.SOCIAL_MEDIA || isHlsOrDash) {
-                ytDlpExtractor.retryEntity(entity)
-            } else {
-                downloadCoordinator.resume(entity)
+            val cleanPath = entity.url.substringBefore('#').substringBefore('?').lowercase()
+            when {
+                cleanPath.endsWith(".m3u8") -> hlsStreamDownloader.resumeEntity(entity)
+                entity.sourceType == DownloadSourceType.SOCIAL_MEDIA || cleanPath.endsWith(".mpd") ->
+                    ytDlpExtractor.retryEntity(entity)
+                else -> downloadCoordinator.resume(entity)
             }
         }
     }
@@ -222,7 +251,12 @@ class MainViewModel @Inject constructor(
         permanent: Boolean = false
     ) {
         viewModelScope.launch {
-            if (entity.sourceType == DownloadSourceType.SOCIAL_MEDIA &&
+            val isHls = entity.url.substringBefore('#').substringBefore('?').lowercase().endsWith(".m3u8")
+            if ((hlsStreamDownloader.isSessionActive(entity.id) || isHls) &&
+                entity.status != DownloadStatus.COMPLETED
+            ) {
+                hlsStreamDownloader.cancel(entity.id)
+            } else if (entity.sourceType == DownloadSourceType.SOCIAL_MEDIA &&
                 entity.status != DownloadStatus.COMPLETED
             ) {
                 ytDlpExtractor.cancel(entity.id)
@@ -369,14 +403,26 @@ class MainViewModel @Inject constructor(
                     if (!cap.userAgent.isNullOrBlank()) put("User-Agent", cap.userAgent!!)
                     if (!cap.referer.isNullOrBlank()) put("Referer", cap.referer!!)
                 }
-                ytDlpExtractor.enqueueStreamUrlDownload(
-                    streamUrl = cap.url.trim(),
-                    customFileName = name,
-                    headers = headers,
-                    turboMerge = currentSettings.turboMergeEnabled,
-                    customSafTreeUri = currentSettings.safTreeUri,
-                    relativeSubdir = cap.relativeDir
-                )
+                val cleanStreamUrl = cap.url.trim()
+                val isHls = cleanStreamUrl.substringBefore('#').substringBefore('?').lowercase().endsWith(".m3u8")
+                if (isHls) {
+                    hlsStreamDownloader.enqueueStreamDownload(
+                        streamUrl = cleanStreamUrl,
+                        customFileName = name,
+                        headers = headers,
+                        turboMerge = currentSettings.turboMergeEnabled,
+                        customSafTreeUri = currentSettings.safTreeUri
+                    )
+                } else {
+                    ytDlpExtractor.enqueueStreamUrlDownload(
+                        streamUrl = cleanStreamUrl,
+                        customFileName = name,
+                        headers = headers,
+                        turboMerge = currentSettings.turboMergeEnabled,
+                        customSafTreeUri = currentSettings.safTreeUri,
+                        relativeSubdir = cap.relativeDir
+                    )
+                }
                 started++
             }
             if (plan.normalRequests.isNotEmpty()) {
@@ -442,6 +488,35 @@ class MainViewModel @Inject constructor(
 
     fun setAdBlockEnabled(enabled: Boolean) {
         viewModelScope.launch { settingsRepository.setAdBlockEnabled(enabled) }
+    }
+
+    /** Checks primary clipboard text once per clip timestamp when window gains focus. */
+    fun checkClipboardOnFocus(clipboardManager: ClipboardManager?) {
+        if (clipboardManager == null || !clipboardManager.hasPrimaryClip()) return
+        val desc = clipboardManager.primaryClipDescription ?: return
+        val isText = desc.hasMimeType(ClipDescription.MIMETYPE_TEXT_PLAIN) ||
+            desc.hasMimeType(ClipDescription.MIMETYPE_TEXT_HTML)
+        if (!isText) return
+        val detected = clipboardTracker.evaluate(desc.timestamp) {
+            clipboardManager.primaryClip
+                ?.takeIf { it.itemCount > 0 }
+                ?.getItemAt(0)
+                ?.coerceToText(appContext)
+                ?.toString()
+        }
+        if (detected != null) {
+            _clipboardPromptUrl.value = detected
+        }
+    }
+
+    fun dismissClipboardPrompt() {
+        _clipboardPromptUrl.value = null
+    }
+
+    fun consumeClipboardPrompt(): String? {
+        val url = _clipboardPromptUrl.value
+        _clipboardPromptUrl.value = null
+        return url
     }
 
     fun setBlockAdultContent(enabled: Boolean) {
@@ -571,8 +646,12 @@ class MainViewModel @Inject constructor(
             _deletedDownloadIds.update { it - entity.id }
             val headers = parseStoredHeadersJson(entity.headersJson)
             val cleanPath = trimmedUrl.substringBefore('#').substringBefore('?').lowercase()
-            val isStream = cleanPath.endsWith(".m3u8") || cleanPath.endsWith(".mpd")
-            if (entity.sourceType == DownloadSourceType.SOCIAL_MEDIA || isStream) {
+            if (cleanPath.endsWith(".m3u8")) {
+                hlsStreamDownloader.resumeEntity(entity)
+                _uiMessages.tryEmit("Re-downloading ${entity.fileName}")
+                return@launch
+            }
+            if (entity.sourceType == DownloadSourceType.SOCIAL_MEDIA || cleanPath.endsWith(".mpd")) {
                 ytDlpExtractor.retryEntity(entity)
                 _uiMessages.tryEmit("Re-downloading ${entity.fileName}")
                 return@launch
@@ -805,14 +884,21 @@ private fun parseStoredHeadersJson(headersJson: String?): Map<String, String> {
 
 internal enum class DownloadOpenRoute {
     FOLDER,
+    APK_INSTALL,
     IN_APP_VIEWER,
     PROBE_TEXT_OR_EXTERNAL,
     EXTERNAL_APP
 }
 
-internal fun resolveDownloadOpenRoute(category: FileCategory, looksLikeDir: Boolean): DownloadOpenRoute =
+internal fun resolveDownloadOpenRoute(
+    category: FileCategory,
+    looksLikeDir: Boolean,
+    fileName: String = ""
+): DownloadOpenRoute =
     when {
         looksLikeDir || category == FileCategory.FOLDER -> DownloadOpenRoute.FOLDER
+        category == FileCategory.APK && FileTypeClassifier.extensionOf(fileName) == "apk" ->
+            DownloadOpenRoute.APK_INSTALL
         category == FileCategory.ARCHIVE || category == FileCategory.TORRENT -> DownloadOpenRoute.EXTERNAL_APP
         category == FileCategory.BINARY -> DownloadOpenRoute.PROBE_TEXT_OR_EXTERNAL
         else -> DownloadOpenRoute.IN_APP_VIEWER
@@ -829,10 +915,15 @@ internal suspend fun openPresentDownloadLikeFileManager(
     onError: (String) -> Unit
 ) {
     val category = FileTypeClassifier.classify(entity.fileName, isDirectory = looksLikeDir)
-    when (resolveDownloadOpenRoute(category, looksLikeDir)) {
+    when (resolveDownloadOpenRoute(category, looksLikeDir, entity.fileName)) {
         DownloadOpenRoute.FOLDER -> {
             storageExporter.openDownloadedFolder(context, uri, safTreeUri).onFailure {
                 onError("Unable to open folder for ${entity.fileName}")
+            }
+        }
+        DownloadOpenRoute.APK_INSTALL -> {
+            ApkSplitInstaller.installSingleApkFromUri(context, uri, entity.fileName).onFailure { err ->
+                onError(err.localizedMessage ?: "Unable to open installer for ${entity.fileName}")
             }
         }
         DownloadOpenRoute.EXTERNAL_APP -> {

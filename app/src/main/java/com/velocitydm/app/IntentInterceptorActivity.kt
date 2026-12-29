@@ -4,6 +4,7 @@ import android.app.TimePickerDialog
 import android.content.Context
 import android.content.Intent
 import android.os.Bundle
+import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
@@ -64,6 +65,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.layout.ContentScale
@@ -79,6 +81,7 @@ import com.velocitydm.core.storage.db.DownloadEntity
 import com.velocitydm.core.storage.export.StorageExporter
 import com.velocitydm.core.storage.model.DownloadScheduleHelper
 import com.velocitydm.core.storage.model.DownloadSourceType
+import com.velocitydm.core.storage.model.DownloadStatus
 import com.velocitydm.core.storage.prefs.SettingsRepository
 import com.velocitydm.core.ui.components.NeoPopBadge
 import com.velocitydm.core.ui.components.NeoPopButton
@@ -92,6 +95,7 @@ import com.velocitydm.core.ui.util.Formatters
 import com.velocitydm.engine.aria2.DownloadCoordinator
 import com.velocitydm.engine.aria2.DownloadForegroundService
 import com.velocitydm.engine.aria2.DownloadScheduleManager
+import com.velocitydm.engine.aria2.HlsStreamDownloader
 import com.velocitydm.engine.aria2.TorrentFileInfo
 import com.velocitydm.engine.ytdlp.MediaFormatOption
 import com.velocitydm.engine.ytdlp.SocialMediaInfo
@@ -104,6 +108,7 @@ import dagger.hilt.android.AndroidEntryPoint
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
@@ -146,6 +151,7 @@ class IntentInterceptorActivity : ComponentActivity() {
 
     @Inject lateinit var urlProbeHelper: UrlProbeHelper
     @Inject lateinit var ytDlpExtractor: YtDlpExtractor
+    @Inject lateinit var hlsStreamDownloader: HlsStreamDownloader
     @Inject lateinit var downloadCoordinator: DownloadCoordinator
     @Inject lateinit var settingsRepository: SettingsRepository
     @Inject lateinit var downloadDao: DownloadDao
@@ -158,6 +164,7 @@ class IntentInterceptorActivity : ComponentActivity() {
         setIntent(intent)
         if (handleLocalUriAndFinishIfNeeded(intent)) return
         if (extractUrlFromIntent(intent).isNullOrBlank()) {
+            notifyMissingSelectionUrlIfNeeded(intent)
             finish()
             return
         }
@@ -171,6 +178,7 @@ class IntentInterceptorActivity : ComponentActivity() {
         activeIntentState.value = intent
 
         if (extractUrlFromIntent(intent).isNullOrBlank()) {
+            notifyMissingSelectionUrlIfNeeded(intent)
             finish()
             return
         }
@@ -226,13 +234,20 @@ class IntentInterceptorActivity : ComponentActivity() {
                                     scheduledForLater = scheduledForLater
                                 )
                             },
-                            onRefreshExisting = { existing, resolvedUrl, effectiveReferer ->
-                                CoroutineScope(Dispatchers.IO).launch {
+                            onRefreshExisting = { existing, resolvedUrl, totalBytes, sourceType, turboMerge, effectiveReferer, customConnections, customSafTreeUri ->
+                                CoroutineScope(SupervisorJob() + Dispatchers.IO).launch {
                                     try {
                                         downloadCoordinator.refreshDownloadLink(
                                             entity = existing,
                                             newUrl = resolvedUrl,
-                                            newReferer = effectiveReferer
+                                            newReferer = effectiveReferer,
+                                            newCookies = cookies,
+                                            newUserAgent = userAgent,
+                                            newTotalBytes = totalBytes,
+                                            newTurboMerge = turboMerge,
+                                            newConnections = customConnections,
+                                            newCustomSafTreeUri = customSafTreeUri,
+                                            newSourceType = sourceType
                                         )
                                     } catch (ce: CancellationException) {
                                         throw ce
@@ -328,10 +343,21 @@ class IntentInterceptorActivity : ComponentActivity() {
                     put(DownloadCoordinator.INTERNAL_TORRENT_SEQUENTIAL_KEY, btSequential.toString())
                 }
             }
-            val isHlsOrDash = resolvedUrl.substringBefore('#').substringBefore('?').lowercase().let {
-                it.endsWith(".m3u8") || it.endsWith(".mpd")
+            val cleanStreamPath = resolvedUrl.substringBefore('#').substringBefore('?').lowercase()
+            val isHls = cleanStreamPath.endsWith(".m3u8")
+            val isDash = cleanStreamPath.endsWith(".mpd")
+            if (isHls && !queueOnly && !scheduledForLater) {
+                hlsStreamDownloader.enqueueStreamDownload(
+                    streamUrl = resolvedUrl,
+                    customFileName = safeFileName,
+                    headers = headers,
+                    turboMerge = turboMerge,
+                    customSafTreeUri = customSafTreeUri
+                )
+                finish()
+                return
             }
-            if (isHlsOrDash && !queueOnly && !scheduledForLater) {
+            if (isDash && !queueOnly && !scheduledForLater) {
                 ytDlpExtractor.enqueueStreamUrlDownload(
                     streamUrl = resolvedUrl,
                     customFileName = safeFileName,
@@ -349,7 +375,7 @@ class IntentInterceptorActivity : ComponentActivity() {
                             url = resolvedUrl,
                             fileName = safeFileName,
                             totalBytes = totalBytes,
-                            sourceType = if (isHlsOrDash) DownloadSourceType.SOCIAL_MEDIA else sourceType,
+                            sourceType = if (isHls || isDash) DownloadSourceType.SOCIAL_MEDIA else sourceType,
                             headers = headers,
                             turboMerge = turboMerge,
                             maxConnections = customConnections,
@@ -400,17 +426,25 @@ class IntentInterceptorActivity : ComponentActivity() {
         return true
     }
 
+    private fun notifyMissingSelectionUrlIfNeeded(intent: Intent?) {
+        if (intent?.action == Intent.ACTION_PROCESS_TEXT) {
+            Toast.makeText(this, "No downloadable URL found in selection", Toast.LENGTH_SHORT).show()
+        }
+    }
+
     private fun extractUrlFromIntent(intent: Intent?): String? {
         if (intent == null) return null
         val clipText = runCatching {
             intent.clipData?.takeIf { it.itemCount > 0 }?.getItemAt(0)?.text?.toString()
         }.getOrNull()
+        val processText = intent.getCharSequenceExtra(Intent.EXTRA_PROCESS_TEXT)?.toString()
         return resolveIntentUrl(
             action = intent.action,
             extraUrl = intent.getStringExtra(EXTRA_URL),
             extraText = intent.getStringExtra(Intent.EXTRA_TEXT),
             clipText = clipText,
-            dataString = intent.dataString
+            dataString = intent.dataString,
+            processText = processText
         )
     }
 }
@@ -457,7 +491,12 @@ private fun CredStyleDownloadSheet(
     onRefreshExisting: (
         existing: DownloadEntity,
         resolvedUrl: String,
-        effectiveReferer: String?
+        totalBytes: Long,
+        sourceType: DownloadSourceType,
+        turboMerge: Boolean,
+        effectiveReferer: String?,
+        customConnections: Int,
+        customSafTreeUri: String?
     ) -> Unit,
     onDismiss: () -> Unit
 ) {
@@ -488,6 +527,8 @@ private fun CredStyleDownloadSheet(
     var selectedTorrentIndices by remember { mutableStateOf<Set<Int>>(emptySet()) }
     var isProbingTorrentFiles by remember { mutableStateOf(false) }
     var probedMimeType by remember { mutableStateOf<String?>(null) }
+    var isWebPageResponse by remember(rawUrl) { mutableStateOf(false) }
+    var existingAutoRefreshEntity by remember(rawUrl) { mutableStateOf<DownloadEntity?>(null) }
     var isResolvingStreamUrl by remember { mutableStateOf(false) }
     var isCheckingDuplicate by remember { mutableStateOf(false) }
     var supportsResume by remember { mutableStateOf<Boolean?>(null) }
@@ -549,11 +590,24 @@ private fun CredStyleDownloadSheet(
                 val checkName = resolveFinalFileName(safeBaseName, socialInfo, selectedFormat)
                 val existing = downloadDao.findByFileName(checkName)
                 if (existing != null) {
-                    duplicatePrompt = DuplicatePromptState(
-                        existing = existing,
-                        suggestedRename = suggestRenamedFileName(safeBaseName),
-                        queueOnly = queueOnly
-                    )
+                    if (shouldAutoUpdateExistingDownload(existing, isWebPageResponse)) {
+                        onRefreshExisting(
+                            existing,
+                            resolvedUrl,
+                            totalBytes,
+                            sourceType,
+                            turboMerge,
+                            refererInput.trim().takeIf { it.isNotBlank() },
+                            maxConnections,
+                            selectedSafUri
+                        )
+                    } else {
+                        duplicatePrompt = DuplicatePromptState(
+                            existing = existing,
+                            suggestedRename = suggestRenamedFileName(safeBaseName),
+                            queueOnly = queueOnly
+                        )
+                    }
                 } else {
                     onStartDownload(
                         resolvedUrl,
@@ -601,7 +655,32 @@ private fun CredStyleDownloadSheet(
         }
         sourceType = if (!cookies.isNullOrBlank()) DownloadSourceType.BROWSER else DownloadSourceType.HTTP
         sourceBadge = null
+        val isHtmlResponse = probe.mimeType?.contains("text/html", ignoreCase = true) == true ||
+            probe.mimeType?.contains("xhtml", ignoreCase = true) == true
+        val isHttpScheme = rawUrl.startsWith("http://", ignoreCase = true) ||
+            rawUrl.startsWith("https://", ignoreCase = true)
+        isWebPageResponse = !fromInAppBrowser &&
+            isHttpScheme &&
+            !probe.isAttachment &&
+            isHtmlResponse &&
+            !looksLikeDirectBinaryUrl(rawUrl) &&
+            !looksLikeDirectBinaryUrl(probe.url)
         return probe
+    }
+
+    LaunchedEffect(fileName, socialInfo, selectedFormat, isProbing, isWebPageResponse) {
+        if (isProbing || isWebPageResponse) {
+            existingAutoRefreshEntity = null
+            return@LaunchedEffect
+        }
+        val safeBaseName = sanitizeInterceptorFileName(fileName, "download.bin")
+        val checkName = resolveFinalFileName(safeBaseName, socialInfo, selectedFormat)
+        val existing = downloadDao.findByFileName(checkName)
+        existingAutoRefreshEntity = if (existing != null && shouldAutoUpdateExistingDownload(existing, isWebPageResponse = false)) {
+            existing
+        } else {
+            null
+        }
     }
 
     LaunchedEffect(rawUrl) {
@@ -675,17 +754,7 @@ private fun CredStyleDownloadSheet(
             isRefiningFormats = false
         } else {
             val probe = probeDirect(refererInput.takeIf { it.isNotBlank() })
-            val isHtmlResponse = probe.mimeType?.contains("text/html", ignoreCase = true) == true ||
-                probe.mimeType?.contains("xhtml", ignoreCase = true) == true
-            val isHttpScheme = rawUrl.startsWith("http://", ignoreCase = true) ||
-                rawUrl.startsWith("https://", ignoreCase = true)
-            if (isExternalViewIntent &&
-                isHttpScheme &&
-                !probe.isAttachment &&
-                isHtmlResponse &&
-                !looksLikeDirectBinaryUrl(rawUrl) &&
-                !looksLikeDirectBinaryUrl(probe.url)
-            ) {
+            if (isExternalViewIntent && isWebPageResponse) {
                 MainActivity.openUrlInBrowser(context, probe.url)
                 onDismiss()
                 return@LaunchedEffect
@@ -1163,8 +1232,97 @@ private fun CredStyleDownloadSheet(
 
                     Spacer(modifier = Modifier.height(10.dp))
 
+                    if (isWebPageResponse) {
+                        val pageNoticeShape = RoundedCornerShape(10.dp)
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(pageNoticeShape)
+                                .background(ObsidianColors.CellularCyan.copy(alpha = 0.08f), pageNoticeShape)
+                                .border(1.dp, ObsidianColors.CellularCyan.copy(alpha = 0.45f), pageNoticeShape)
+                                .padding(horizontal = 12.dp, vertical = 10.dp)
+                        ) {
+                            Text(
+                                text = "WEBPAGE DETECTED INSTEAD OF FILE",
+                                style = NeoPopTypography.LabelUppercase.copy(
+                                    color = ObsidianColors.CellularCyan,
+                                    fontSize = 10.sp
+                                )
+                            )
+                            Spacer(modifier = Modifier.height(3.dp))
+                            Text(
+                                text = "Open in Velocity Browser to download the real file from the page.",
+                                style = NeoPopTypography.BodyMedium.copy(
+                                    color = ObsidianColors.OffWhite,
+                                    fontSize = 12.sp
+                                )
+                            )
+                            Spacer(modifier = Modifier.height(10.dp))
+                            NeoPopButton(
+                                onClick = {
+                                    haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                                    MainActivity.openUrlInBrowser(context, resolvedUrl)
+                                    onDismiss()
+                                },
+                                faceColor = ObsidianColors.CellularCyan,
+                                edgeColor = Color(0xFF0097A7),
+                                bottomEdgeColor = Color(0xFF006064),
+                                height = 46.dp,
+                                modifier = Modifier.fillMaxWidth()
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Default.Language,
+                                    contentDescription = null,
+                                    tint = ObsidianColors.Background,
+                                    modifier = Modifier.size(18.dp)
+                                )
+                                Spacer(modifier = Modifier.width(8.dp))
+                                Text(
+                                    text = "OPEN IN BROWSER",
+                                    style = NeoPopTypography.LabelUppercase.copy(
+                                        color = ObsidianColors.Background
+                                    )
+                                )
+                            }
+                        }
+                        Spacer(modifier = Modifier.height(10.dp))
+                    }
+
+                    if (existingAutoRefreshEntity != null && !isWebPageResponse) {
+                        val refreshNoticeShape = RoundedCornerShape(10.dp)
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(refreshNoticeShape)
+                                .background(ObsidianColors.ElectricMint.copy(alpha = 0.08f), refreshNoticeShape)
+                                .border(1.dp, ObsidianColors.ElectricMint.copy(alpha = 0.45f), refreshNoticeShape)
+                                .padding(horizontal = 12.dp, vertical = 8.dp)
+                        ) {
+                            Text(
+                                text = "UPDATING FAILED DOWNLOAD",
+                                style = NeoPopTypography.LabelUppercase.copy(
+                                    color = ObsidianColors.ElectricMint,
+                                    fontSize = 10.sp
+                                )
+                            )
+                            Spacer(modifier = Modifier.height(2.dp))
+                            Text(
+                                text = "Swipe to replace the failed link and resume directly in your existing card.",
+                                style = NeoPopTypography.BodyMedium.copy(
+                                    color = ObsidianColors.OffWhite,
+                                    fontSize = 11.5.sp
+                                )
+                            )
+                        }
+                        Spacer(modifier = Modifier.height(10.dp))
+                    }
+
                     NeoPopSwipeToDownload(
-                        label = "SWIPE TO DOWNLOAD",
+                        label = when {
+                            isWebPageResponse -> "SWIPE TO DOWNLOAD PAGE"
+                            existingAutoRefreshEntity != null -> "SWIPE TO UPDATE & DOWNLOAD"
+                            else -> "SWIPE TO DOWNLOAD"
+                        },
                         onConfirmed = {
                             scheduleForLater = false
                             submitWithDuplicateCheck(queueOnly = false)
@@ -1179,6 +1337,7 @@ private fun CredStyleDownloadSheet(
     duplicatePrompt?.let { prompt ->
         DuplicateFileDialog(
             existingFileName = prompt.existing.fileName,
+            existingStatus = prompt.existing.status,
             suggestedRename = prompt.suggestedRename,
             queueOnly = prompt.queueOnly,
             onDismiss = { duplicatePrompt = null },
@@ -1207,7 +1366,12 @@ private fun CredStyleDownloadSheet(
                 onRefreshExisting(
                     prompt.existing,
                     resolvedUrl,
-                    refererInput.trim().takeIf { it.isNotBlank() }
+                    totalBytes,
+                    sourceType,
+                    turboMerge,
+                    refererInput.trim().takeIf { it.isNotBlank() },
+                    maxConnections,
+                    selectedSafUri
                 )
             }
         )
@@ -1692,10 +1856,16 @@ internal fun resolveIntentUrl(
     extraUrl: String?,
     extraText: String?,
     clipText: String?,
-    dataString: String?
+    dataString: String?,
+    processText: String? = null
 ): String? {
     val candidate = when {
         !extraUrl.isNullOrBlank() -> extraUrl
+        action == Intent.ACTION_PROCESS_TEXT -> {
+            extractUrlFromSharedText(processText)
+                ?: extractUrlFromSharedText(extraText)
+                ?: extractUrlFromSharedText(clipText)
+        }
         action == Intent.ACTION_SEND -> {
             extractUrlFromSharedText(extraText)
                 ?: extractUrlFromSharedText(clipText)
@@ -1744,9 +1914,18 @@ internal fun normalizeSupportedUrl(candidate: String?): String? {
     return trimmed.takeIf { isSupported }
 }
 
+internal fun shouldAutoUpdateExistingDownload(
+    existing: DownloadEntity,
+    isWebPageResponse: Boolean
+): Boolean {
+    if (isWebPageResponse) return false
+    return existing.status == DownloadStatus.ERROR
+}
+
 @Composable
 private fun DuplicateFileDialog(
     existingFileName: String,
+    existingStatus: DownloadStatus,
     suggestedRename: String,
     queueOnly: Boolean,
     onDismiss: () -> Unit,
@@ -1756,6 +1935,7 @@ private fun DuplicateFileDialog(
     var renamedInput by remember(suggestedRename) { mutableStateOf(suggestedRename) }
     val dialogShape = RoundedCornerShape(12.dp)
     val inputShape = RoundedCornerShape(10.dp)
+    val isCompletedExisting = existingStatus == DownloadStatus.COMPLETED
 
     Dialog(onDismissRequest = onDismiss) {
         Column(
@@ -1772,7 +1952,11 @@ private fun DuplicateFileDialog(
             )
             Spacer(modifier = Modifier.height(6.dp))
             Text(
-                text = "\"$existingFileName\" already exists. Rename or update the existing link.",
+                text = if (isCompletedExisting) {
+                    "\"$existingFileName\" already exists. Rename or replace & re-download it."
+                } else {
+                    "\"$existingFileName\" already exists. Rename or update the existing link."
+                },
                 style = NeoPopTypography.BodyMedium,
                 maxLines = 2,
                 overflow = TextOverflow.Ellipsis
@@ -1826,8 +2010,10 @@ private fun DuplicateFileDialog(
                 modifier = Modifier.fillMaxWidth()
             ) {
                 Text(
-                    text = "UPDATE EXISTING LINK",
-                    style = NeoPopTypography.LabelUppercase.copy(color = ObsidianColors.CellularCyan)
+                    text = if (isCompletedExisting) "REPLACE & RE-DOWNLOAD" else "UPDATE EXISTING LINK",
+                    style = NeoPopTypography.LabelUppercase.copy(
+                        color = if (isCompletedExisting) ObsidianColors.CoralRed else ObsidianColors.CellularCyan
+                    )
                 )
             }
         }

@@ -25,13 +25,13 @@ internal object BatteryOptimizationHelper {
                     )
                 )
             }
-            add(Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS))
             add(
                 Intent(
                     Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
                     Uri.parse("package:${context.packageName}")
                 )
             )
+            add(Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS))
         }
         for (intent in candidates) {
             if (context !is Activity) {
