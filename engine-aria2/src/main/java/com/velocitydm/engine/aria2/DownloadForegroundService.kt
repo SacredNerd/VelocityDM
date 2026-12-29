@@ -89,6 +89,7 @@ class DownloadForegroundService : Service() {
     @Inject lateinit var torrentNetMergeRelay: TorrentNetMergeRelay
     @Inject lateinit var networkMonitor: NetworkMonitor
     @Inject lateinit var multiPartHttpEngine: MultiPartHttpEngine
+    @Inject lateinit var hlsStreamDownloader: HlsStreamDownloader
     @Inject lateinit var notificationManager: DownloadNotificationManager
     @Inject lateinit var downloadCoordinatorLazy: Lazy<DownloadCoordinator>
     @Inject lateinit var socialDownloadControl: SocialDownloadControl
@@ -120,33 +121,27 @@ class DownloadForegroundService : Service() {
                     try {
                         syncRoomNotificationsImmediately()
                         val settings = settingsRepository.settings.first()
-                        runCatching {
-                            val rows = downloadDao.observeAll().first()
+                        val rows = runCatching { downloadDao.observeAll().first() }.getOrDefault(emptyList())
+                        val hasAria2Work = rows.any { isAria2ManagedRow(it) }
+                        if (hasAria2Work) {
                             rows.filter {
                                 it.sourceType == DownloadSourceType.TORRENT && it.status != DownloadStatus.COMPLETED
                             }.forEach { row ->
                                 torrentNetMergeRelay.registerExtraTrackers(MagnetUtils.extractTrackers(row.url))
                             }
+                            multiPathProxy.start()
+                            torrentNetMergeRelay.start()
+                            processManager.ensureStarted(
+                                settings.maxConnections,
+                                settings.torrentSequentialDownload,
+                                settings.globalSpeedLimitKbps
+                            )
+                        } else {
+                            multiPathProxy.start()
                         }
-                        multiPathProxy.start()
-                        torrentNetMergeRelay.start()
-                        if (settings.turboMergeEnabled && networkMonitor.cellularNetwork == null && !networkMonitor.isCellularCapReached()) {
-                            val deadline = System.currentTimeMillis() + 900L
-                            while (networkMonitor.cellularNetwork == null && System.currentTimeMillis() < deadline) {
-                                delay(60L)
-                            }
-                        }
-                        val aria2AlreadyRunning = processManager.isRunning()
-                        processManager.ensureStarted(
-                            settings.maxConnections,
-                            settings.torrentSequentialDownload,
-                            settings.globalSpeedLimitKbps
-                        )
                         multiPartHttpEngine.setGlobalSpeedLimitKbps(settings.globalSpeedLimitKbps)
+                        hlsStreamDownloader.setGlobalSpeedLimitKbps(settings.globalSpeedLimitKbps)
                         DownloadScheduleManager.syncAlarm(this@DownloadForegroundService, settings)
-                        if (!aria2AlreadyRunning) {
-                            delay(400)
-                        }
                         runPollingLoop()
                     } finally {
                         synchronized(serviceLock) {
@@ -193,15 +188,25 @@ class DownloadForegroundService : Service() {
             val activeEntities = allRows.filter {
                 it.status == DownloadStatus.ACTIVE || it.status == DownloadStatus.EXTRACTING
             }
-            if (activeEntities.isNotEmpty()) {
+            val queuedEntities = allRows.filter { it.status == DownloadStatus.QUEUED }
+            if (activeEntities.isNotEmpty() || queuedEntities.isNotEmpty()) {
                 val settings = settingsRepository.settings.first()
                 notificationManager.updateActiveNotifications(
                     activeEntities = activeEntities,
                     pausedEntities = emptyList(),
-                    turboMergeEnabled = settings.turboMergeEnabled
+                    turboMergeEnabled = settings.turboMergeEnabled,
+                    queuedEntities = queuedEntities
                 )
             }
         }
+    }
+
+    private fun isAria2ManagedRow(row: DownloadEntity): Boolean {
+        if (row.status == DownloadStatus.COMPLETED || row.status == DownloadStatus.ERROR) return false
+        return row.gid != null ||
+            row.sourceType == DownloadSourceType.TORRENT ||
+            MagnetUtils.isMagnetUri(row.url) ||
+            MagnetUtils.isTorrentUrl(row.url)
     }
 
     private suspend fun runPollingLoop() {
@@ -218,23 +223,6 @@ class DownloadForegroundService : Service() {
                 pollTicks++
                 val loopStartId = synchronized(serviceLock) { lastStartId }
 
-                if (!processManager.isRunning()) {
-                    val settings = settingsRepository.settings.first()
-                    processManager.ensureStarted(
-                        settings.maxConnections,
-                        settings.torrentSequentialDownload,
-                        settings.globalSpeedLimitKbps
-                    )
-                    lastAppliedSpeedLimitKbps = settings.globalSpeedLimitKbps
-                    delay(500)
-                }
-
-                val active = rpcClient.tellActive()
-                val waiting = rpcClient.tellWaiting()
-                val stopped = rpcClient.tellStopped()
-                val allAriaTasks = active + waiting + stopped
-                networkMonitor.reportDirectThroughput(active.sumOf { it.downloadSpeed })
-
                 val currentSettings = settingsRepository.settings.first()
                 if (currentSettings.globalSpeedLimitKbps != lastAppliedSpeedLimitKbps) {
                     lastAppliedSpeedLimitKbps = currentSettings.globalSpeedLimitKbps
@@ -243,6 +231,25 @@ class DownloadForegroundService : Service() {
                     }
                 }
                 val preAllRows = downloadDao.observeAll().first()
+                val needsAria2 = preAllRows.any { isAria2ManagedRow(it) } || processManager.isRunning()
+                val allAriaTasks = if (needsAria2) {
+                    if (!processManager.isRunning()) {
+                        processManager.ensureStarted(
+                            currentSettings.maxConnections,
+                            currentSettings.torrentSequentialDownload,
+                            currentSettings.globalSpeedLimitKbps
+                        )
+                        lastAppliedSpeedLimitKbps = currentSettings.globalSpeedLimitKbps
+                        delay(250)
+                    }
+                    val active = rpcClient.tellActive()
+                    val waiting = rpcClient.tellWaiting()
+                    val stopped = rpcClient.tellStopped()
+                    networkMonitor.reportDirectThroughput(active.sumOf { it.downloadSpeed })
+                    active + waiting + stopped
+                } else {
+                    emptyList()
+                }
                 val matchedRowIdsInAria = mutableSetOf<String>()
                 val aria2Overrides = mutableMapOf<String, DownloadEntity>()
 
@@ -484,30 +491,30 @@ class DownloadForegroundService : Service() {
                                     val errMsg = exportResult.exceptionOrNull()?.message
                                         ?.takeIf { it.isNotBlank() }
                                         ?: "Failed to export downloaded file"
-                                    downloadDao.upsert(
-                                        latestRow.copy(
-                                            fileName = finalDisplayName,
-                                            status = DownloadStatus.ERROR,
-                                            totalBytes = if (task.totalLength > 0) task.totalLength else latestRow.totalBytes,
-                                            downloadedBytes = task.completedLength,
-                                            speedBytesPerSec = 0L,
-                                            errorMessage = errMsg
-                                        )
+                                    val errorEntity = latestRow.copy(
+                                        fileName = finalDisplayName,
+                                        status = DownloadStatus.ERROR,
+                                        totalBytes = if (task.totalLength > 0) task.totalLength else latestRow.totalBytes,
+                                        downloadedBytes = task.completedLength,
+                                        speedBytesPerSec = 0L,
+                                        errorMessage = errMsg
                                     )
+                                    downloadDao.upsert(errorEntity)
+                                    notificationManager.showErrorNotification(errorEntity)
                                 }
                             }
                         }
                         "error" -> {
                             val latestRow = downloadDao.getById(existing.id) ?: continue
                             if (latestRow.status != DownloadStatus.ERROR) {
-                                downloadDao.upsert(
-                                    latestRow.copy(
-                                        fileName = resolvedTorrentName,
-                                        status = DownloadStatus.ERROR,
-                                        speedBytesPerSec = 0L,
-                                        errorMessage = task.errorMessage ?: "Download failed"
-                                    )
+                                val errorEntity = latestRow.copy(
+                                    fileName = resolvedTorrentName,
+                                    status = DownloadStatus.ERROR,
+                                    speedBytesPerSec = 0L,
+                                    errorMessage = task.errorMessage ?: "Download failed"
                                 )
+                                downloadDao.upsert(errorEntity)
+                                notificationManager.showErrorNotification(errorEntity)
                             }
                         }
                     }
@@ -546,7 +553,7 @@ class DownloadForegroundService : Service() {
                         newlyCompletedEntities.add(entity)
                         finishedTrackedIds.add(trackedId)
                     } else if (entity.status == DownloadStatus.ERROR) {
-                        notificationManager.dismissForDownload(trackedId)
+                        notificationManager.showErrorNotification(entity)
                         finishedTrackedIds.add(trackedId)
                     }
                 }
@@ -556,23 +563,26 @@ class DownloadForegroundService : Service() {
                     .mapNotNull { rowById[it] }
                     .filter { it.status == DownloadStatus.PAUSED }
 
-                if (activeEntities.isNotEmpty()) {
+                val queuedEntities = allRows.filter { it.status == DownloadStatus.QUEUED }
+
+                if (activeEntities.isNotEmpty() || (multiPartHttpEngine.hasPendingWork() || hlsStreamDownloader.hasPendingWork()) && queuedEntities.isNotEmpty()) {
                     hadActiveDownloads = true
                     idleTicks = 0
                     notificationManager.updateActiveNotifications(
                         activeEntities = activeEntities,
                         pausedEntities = pausedEntities,
-                        turboMergeEnabled = currentSettings.turboMergeEnabled
+                        turboMergeEnabled = currentSettings.turboMergeEnabled,
+                        queuedEntities = queuedEntities
                     )
                     newlyCompletedEntities.forEach { notificationManager.showCompletedNotification(it) }
-                } else if (multiPartHttpEngine.hasPendingWork()) {
+                } else if (multiPartHttpEngine.hasPendingWork() || hlsStreamDownloader.hasPendingWork()) {
                     idleTicks = 0
                     newlyCompletedEntities.forEach { notificationManager.showCompletedNotification(it) }
                 } else {
                     idleTicks++
                     if (hadActiveDownloads || newlyCompletedEntities.isNotEmpty() || idleTicks > 5) {
                         val stoppedForeground = synchronized(serviceLock) {
-                            if (loopStartId == lastStartId && !multiPartHttpEngine.hasPendingWork()) {
+                            if (loopStartId == lastStartId && !multiPartHttpEngine.hasPendingWork() && !hlsStreamDownloader.hasPendingWork()) {
                                 if (isInForeground) {
                                     stopForeground(STOP_FOREGROUND_REMOVE)
                                     isInForeground = false
@@ -596,7 +606,7 @@ class DownloadForegroundService : Service() {
                     }
                 }
 
-                notificationManager.awaitRefreshSignal(750L)
+                notificationManager.awaitRefreshSignal(400L)
             } catch (ce: CancellationException) {
                 throw ce
             } catch (_: Throwable) {
@@ -639,7 +649,8 @@ class DownloadForegroundService : Service() {
                     row.status == DownloadStatus.QUEUED &&
                         (DownloadScheduleHelper.isScheduledForWindow(row.headersJson) ||
                             DownloadScheduleHelper.isPausedBySchedule(row.headersJson)) &&
-                        !multiPartHttpEngine.isSessionActive(row.id)
+                        !multiPartHttpEngine.isSessionActive(row.id) &&
+                        !hlsStreamDownloader.isSessionActive(row.id)
                 }.forEach { scheduled ->
                     val cleanedHeaders = DownloadScheduleHelper.withFlag(
                         scheduled.headersJson,

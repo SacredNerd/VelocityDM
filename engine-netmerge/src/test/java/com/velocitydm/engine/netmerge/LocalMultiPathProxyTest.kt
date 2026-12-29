@@ -27,16 +27,25 @@ class LocalMultiPathProxyTest {
         override var wifiNetwork: Network? = null,
         override var cellularNetwork: Network? = null,
         override var turboMergeEnabled: Boolean = true,
-        var cellularCapReached: Boolean = false
+        var cellularCapReached: Boolean = false,
+        var defaultTransportCellular: Boolean = false
     ) : NetMergeState {
         val recordedBytes = AtomicLong(0L)
+        val wifiRecordedBytes = AtomicLong(0L)
+        val cellularRecordedBytes = AtomicLong(0L)
         val proxyRunningState = AtomicBoolean(false)
         val monitoringStarted = AtomicBoolean(false)
 
         override fun isCellularCapReached(): Boolean = cellularCapReached
+        override fun isDefaultTransportCellular(): Boolean = defaultTransportCellular
         override fun getSpeedRatio(): Pair<Long, Long> = 1L to 1L
         override fun recordBytes(isCellular: Boolean, bytes: Long) {
             recordedBytes.addAndGet(bytes)
+            if (isCellular) {
+                cellularRecordedBytes.addAndGet(bytes)
+            } else {
+                wifiRecordedBytes.addAndGet(bytes)
+            }
         }
         override fun setProxyRunning(running: Boolean) {
             proxyRunningState.set(running)
@@ -336,6 +345,47 @@ class LocalMultiPathProxyTest {
                 runCatching { client.close() }
                 proxy.stop()
                 upstreamThread.join(2_000)
+            }
+        }
+    }
+
+    @Test
+    fun `unbound fallback bills cellular bytes when default transport is cellular`() {
+        val netState = FakeNetMergeState(
+            wifiNetwork = null,
+            cellularNetwork = null,
+            defaultTransportCellular = true
+        )
+        val proxy = LocalMultiPathProxy(netState, bindPort = 0)
+
+        ServerSocket(0, 8, InetAddress.getByName("127.0.0.1")).use { upstream ->
+            val serverThread = thread(start = true) {
+                upstream.accept().use { client ->
+                    client.soTimeout = 5_000
+                    readHeaders(BufferedInputStream(client.getInputStream()))
+                    val body = "cellular-payload-12345"
+                    val resp = "HTTP/1.1 200 OK\r\nContent-Length: ${body.length}\r\nConnection: close\r\n\r\n$body"
+                    client.getOutputStream().write(resp.toByteArray(Charsets.ISO_8859_1))
+                    client.getOutputStream().flush()
+                }
+            }
+
+            proxy.start()
+            try {
+                Socket("127.0.0.1", proxy.boundPort).use { client ->
+                    client.soTimeout = 5_000
+                    val req = "GET http://127.0.0.1:${upstream.localPort}/mobile.bin HTTP/1.1\r\n" +
+                        "Host: 127.0.0.1:${upstream.localPort}\r\n\r\n"
+                    client.getOutputStream().write(req.toByteArray(Charsets.ISO_8859_1))
+                    client.getOutputStream().flush()
+                    val response = readUntilEnd(client.getInputStream())
+                    assertTrue(response.endsWith("cellular-payload-12345"))
+                }
+                serverThread.join(3_000)
+                assertTrue(netState.cellularRecordedBytes.get() > 0L)
+                assertEquals(0L, netState.wifiRecordedBytes.get())
+            } finally {
+                proxy.stop()
             }
         }
     }

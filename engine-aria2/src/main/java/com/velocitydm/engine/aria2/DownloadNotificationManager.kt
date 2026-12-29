@@ -24,14 +24,17 @@ class DownloadNotificationManager @Inject constructor(
     companion object {
         const val CHANNEL_PROGRESS = "velocity_downloads"
         const val CHANNEL_COMPLETED = "velocity_downloads_completed"
+        const val CHANNEL_FAILED = "velocity_downloads_failed"
         const val FOREGROUND_NOTIFICATION_ID = 1001
         private const val GROUP_ACTIVE = "com.velocitydm.GROUP_ACTIVE_DOWNLOADS"
+        private const val ERROR_ACCENT_COLOR = 0xFFFF5252.toInt()
     }
 
     private val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
     private val stateLock = Any()
     private val refreshChannel = Channel<Unit>(Channel.CONFLATED)
     private val notifiedCompletedIds = ConcurrentHashMap.newKeySet<String>()
+    private val notifiedErrorIds = ConcurrentHashMap.newKeySet<String>()
     private val activeChildIds = ConcurrentHashMap.newKeySet<String>()
     private val pausedChildIds = ConcurrentHashMap.newKeySet<String>()
 
@@ -59,8 +62,14 @@ class DownloadNotificationManager @Inject constructor(
                 "Downloaded Files",
                 NotificationManager.IMPORTANCE_DEFAULT
             )
+            val failedChannel = NotificationChannel(
+                CHANNEL_FAILED,
+                "Failed Downloads",
+                NotificationManager.IMPORTANCE_DEFAULT
+            )
             nm.createNotificationChannel(progressChannel)
             nm.createNotificationChannel(completedChannel)
+            nm.createNotificationChannel(failedChannel)
         }
     }
 
@@ -73,21 +82,29 @@ class DownloadNotificationManager @Inject constructor(
             .setContentIntent(intentFactory.createLaunchAppPendingIntent(context))
             .setOngoing(true)
             .setOnlyAlertOnce(true)
+            .setForegroundServiceBehavior(NotificationCompat.FOREGROUND_SERVICE_IMMEDIATE)
             .build()
     }
 
     fun updateActiveNotifications(
         activeEntities: List<DownloadEntity>,
         pausedEntities: List<DownloadEntity>,
-        turboMergeEnabled: Boolean
+        turboMergeEnabled: Boolean,
+        queuedEntities: List<DownloadEntity> = emptyList()
     ): Notification = synchronized(stateLock) {
         ensureChannels()
 
-        val activeIds = activeEntities.map { it.id }.toSet()
+        val displayActive = if (activeEntities.isNotEmpty()) activeEntities else queuedEntities
+        val activeIds = displayActive.map { it.id }.toSet()
         val pausedIds = pausedEntities.map { it.id }.toSet()
         val keepChildIds = activeIds + pausedIds
+        activeIds.forEach { id ->
+            if (notifiedErrorIds.remove(id)) {
+                nm.cancel(errorNotificationId(id))
+            }
+        }
 
-        if (activeEntities.isEmpty() && pausedEntities.isEmpty()) {
+        if (displayActive.isEmpty() && pausedEntities.isEmpty()) {
             (activeChildIds + pausedChildIds).forEach { id ->
                 nm.cancel(progressNotificationId(id))
             }
@@ -99,8 +116,8 @@ class DownloadNotificationManager @Inject constructor(
             return@synchronized waiting
         }
 
-        if (activeEntities.size == 1 && pausedEntities.isEmpty()) {
-            val single = activeEntities.first()
+        if (displayActive.size == 1 && pausedEntities.isEmpty()) {
+            val single = displayActive.first()
             // Ensure strictly ONE notification on 1001 when transitioning from multi, paused, or prior process
             (activeChildIds + pausedChildIds).forEach { id ->
                 nm.cancel(progressNotificationId(id))
@@ -126,7 +143,7 @@ class DownloadNotificationManager @Inject constructor(
         val keepNotificationIds = keepChildIds.mapTo(mutableSetOf()) { progressNotificationId(it) }
         cancelStaleProgressNotifications(keepNotificationIds)
 
-        activeEntities.forEach { entity ->
+        displayActive.forEach { entity ->
             val childNotif = buildSingleActiveNotification(entity, turboMergeEnabled, grouped = true)
             nm.notify(progressNotificationId(entity.id), childNotif)
             activeChildIds.add(entity.id)
@@ -140,19 +157,19 @@ class DownloadNotificationManager @Inject constructor(
             activeChildIds.remove(entity.id)
         }
 
-        val totalSpeed = activeEntities.sumOf { it.speedBytesPerSec }
-        val totalBytes = activeEntities.sumOf { it.totalBytes.coerceAtLeast(0L) }
-        val downloadedBytes = activeEntities.sumOf { it.downloadedBytes.coerceAtLeast(0L) }
+        val totalSpeed = displayActive.sumOf { it.speedBytesPerSec }
+        val totalBytes = displayActive.sumOf { it.totalBytes.coerceAtLeast(0L) }
+        val downloadedBytes = displayActive.sumOf { it.downloadedBytes.coerceAtLeast(0L) }
         val pct = if (totalBytes > 0L) {
             ((downloadedBytes * 100L) / totalBytes).toInt().coerceIn(0, 100)
         } else -1
 
         val summaryTitle = when {
-            activeEntities.isNotEmpty() && pausedEntities.isNotEmpty() ->
-                "${activeEntities.size} downloading • ${pausedEntities.size} paused"
-            activeEntities.isNotEmpty() ->
-                if (pct >= 0) "Downloading ${activeEntities.size} files • $pct%"
-                else "Downloading ${activeEntities.size} files"
+            displayActive.isNotEmpty() && pausedEntities.isNotEmpty() ->
+                "${displayActive.size} downloading • ${pausedEntities.size} paused"
+            displayActive.isNotEmpty() ->
+                if (pct >= 0) "Downloading ${displayActive.size} files • $pct%"
+                else "Downloading ${displayActive.size} files"
             else -> "${pausedEntities.size} downloads paused"
         }
         val summaryText = "${formatSpeed(totalSpeed)} • Turbo Merge ${if (turboMergeEnabled) "ON" else "OFF"}"
@@ -164,6 +181,7 @@ class DownloadNotificationManager @Inject constructor(
             .setContentIntent(intentFactory.createLaunchAppPendingIntent(context))
             .setOngoing(true)
             .setOnlyAlertOnce(true)
+            .setForegroundServiceBehavior(NotificationCompat.FOREGROUND_SERVICE_IMMEDIATE)
             .setGroup(GROUP_ACTIVE)
             .setGroupSummary(true)
             .setGroupAlertBehavior(NotificationCompat.GROUP_ALERT_SUMMARY)
@@ -267,6 +285,102 @@ class DownloadNotificationManager @Inject constructor(
         notifiedCompletedIds.remove(downloadId)
     }
 
+    fun clearErrorMarker(downloadId: String) {
+        synchronized(stateLock) {
+            notifiedErrorIds.remove(downloadId)
+            nm.cancel(errorNotificationId(downloadId))
+        }
+    }
+
+    /** Displays a persistent failure/webpage notification using a distinct error icon and quick actions. */
+    fun showErrorNotification(entity: DownloadEntity) {
+        synchronized(stateLock) {
+            ensureChannels()
+
+            activeChildIds.remove(entity.id)
+            pausedChildIds.remove(entity.id)
+            nm.cancel(progressNotificationId(entity.id))
+
+            if (!notifiedErrorIds.add(entity.id)) return@synchronized
+
+            val isWebpage = isWebpageErrorMessage(entity.errorMessage)
+            val isHttpUrl = entity.url.startsWith("http://", ignoreCase = true) ||
+                entity.url.startsWith("https://", ignoreCase = true)
+            val reason = entity.errorMessage?.takeIf { it.isNotBlank() } ?: "Download failed"
+            val title = if (isWebpage) {
+                "Webpage returned • ${entity.fileName}"
+            } else {
+                "Download failed • ${entity.fileName}"
+            }
+            val summaryText = if (isWebpage && isHttpUrl) {
+                "Tap to open in Browser and download from page"
+            } else {
+                reason
+            }
+
+            val openInBrowserIntent = if (isHttpUrl) {
+                intentFactory.createActionPendingIntent(
+                    context = context,
+                    action = DownloadNotificationContract.ACTION_OPEN_IN_BROWSER,
+                    downloadId = entity.id,
+                    requestCode = requestCodeFor(entity.id, 21)
+                )
+            } else null
+
+            val retryIntent = intentFactory.createActionPendingIntent(
+                context = context,
+                action = DownloadNotificationContract.ACTION_RESUME,
+                downloadId = entity.id,
+                requestCode = requestCodeFor(entity.id, 22)
+            )
+
+            val contentIntent = if (isWebpage && openInBrowserIntent != null) {
+                openInBrowserIntent
+            } else {
+                intentFactory.createLaunchAppPendingIntent(context)
+            }
+
+            val builder = NotificationCompat.Builder(context, CHANNEL_FAILED)
+                .setSmallIcon(intentFactory.errorNotificationIconRes)
+                .setColor(ERROR_ACCENT_COLOR)
+                .setContentTitle(title)
+                .setContentText(summaryText)
+                .setStyle(NotificationCompat.BigTextStyle().bigText(summaryText))
+                .setContentIntent(contentIntent)
+                .setOngoing(false)
+                .setAutoCancel(true)
+
+            if (isWebpage && openInBrowserIntent != null) {
+                builder.addAction(
+                    android.R.drawable.ic_menu_compass,
+                    "Open in Browser",
+                    openInBrowserIntent
+                )
+                builder.addAction(
+                    android.R.drawable.ic_popup_sync,
+                    "Retry",
+                    retryIntent
+                )
+            } else {
+                builder.addAction(
+                    android.R.drawable.ic_popup_sync,
+                    "Retry",
+                    retryIntent
+                )
+                if (openInBrowserIntent != null) {
+                    builder.addAction(
+                        android.R.drawable.ic_menu_compass,
+                        "Open in Browser",
+                        openInBrowserIntent
+                    )
+                }
+            }
+
+            nm.notify(errorNotificationId(entity.id), builder.build())
+        }
+        requestImmediateRefresh()
+    }
+
     fun dismissProgressNotification(downloadId: String) {
         synchronized(stateLock) {
             activeChildIds.remove(downloadId)
@@ -281,8 +395,10 @@ class DownloadNotificationManager @Inject constructor(
             activeChildIds.remove(downloadId)
             pausedChildIds.remove(downloadId)
             notifiedCompletedIds.remove(downloadId)
+            notifiedErrorIds.remove(downloadId)
             nm.cancel(progressNotificationId(downloadId))
             nm.cancel(completedNotificationId(downloadId))
+            nm.cancel(errorNotificationId(downloadId))
         }
         requestImmediateRefresh()
     }
@@ -340,6 +456,7 @@ class DownloadNotificationManager @Inject constructor(
             .setContentIntent(intentFactory.createLaunchAppPendingIntent(context))
             .setOngoing(true)
             .setOnlyAlertOnce(true)
+            .setForegroundServiceBehavior(NotificationCompat.FOREGROUND_SERVICE_IMMEDIATE)
             .setProgress(100, pct.coerceAtLeast(0), pct < 0)
 
         if (grouped) {
@@ -421,6 +538,10 @@ class DownloadNotificationManager @Inject constructor(
 
     private fun completedNotificationId(downloadId: String): Int {
         return 1_100_000_000 + (downloadId.hashCode() and 0x0FFFFFFF)
+    }
+
+    private fun errorNotificationId(downloadId: String): Int {
+        return 1_200_000_000 + (downloadId.hashCode() and 0x0FFFFFFF)
     }
 
     private fun requestCodeFor(downloadId: String, salt: Int): Int {

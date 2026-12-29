@@ -35,6 +35,7 @@ import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicReference
 import kotlin.concurrent.thread
 
@@ -123,22 +124,33 @@ class MultiPartHttpEngineTest {
         override suspend fun defaultSafTreeUri(): String? = defaultSaf
     }
 
-    private class FakeNetwork : HttpEngineNetwork {
+    private class FakeNetwork(
+        var defaultTransportCellular: Boolean = false
+    ) : HttpEngineNetwork {
+        val wifiBytes = AtomicLong(0L)
+        val cellularBytes = AtomicLong(0L)
         override fun startMonitoring() {}
         override val wifiNetwork: Network? = null
         override val cellularNetwork: Network? = null
         override fun isCellularCapReached(): Boolean = false
-        override fun recordBytes(isCellular: Boolean, bytes: Long) {}
+        override fun isDefaultTransportCellular(): Boolean = defaultTransportCellular
+        override fun recordBytes(isCellular: Boolean, bytes: Long) {
+            if (isCellular) cellularBytes.addAndGet(bytes) else wifiBytes.addAndGet(bytes)
+        }
     }
 
     private class FakeNotifications : HttpEngineNotifications {
         val completedEntities = CopyOnWriteArrayList<DownloadEntity>()
+        val failedEntities = CopyOnWriteArrayList<DownloadEntity>()
         override fun startForegroundService() {}
         override fun requestImmediateRefresh() {}
         override fun dismissProgressNotification(downloadId: String) {}
         override fun dismissForDownload(downloadId: String) {}
         override fun showCompletedNotification(entity: DownloadEntity) {
             completedEntities.add(entity)
+        }
+        override fun showErrorNotification(entity: DownloadEntity) {
+            failedEntities.add(entity)
         }
     }
 
@@ -212,14 +224,16 @@ class MultiPartHttpEngineTest {
     private fun createEngine(
         dao: FakeDownloadDao = FakeDownloadDao(),
         storage: FakeHttpStorage = FakeHttpStorage(tempFolder.newFolder("staging"), tempFolder.newFolder("export")),
-        settings: FakeSettings = FakeSettings()
+        settings: FakeSettings = FakeSettings(),
+        network: FakeNetwork = FakeNetwork(),
+        notifications: FakeNotifications = FakeNotifications()
     ): Triple<MultiPartHttpEngine, FakeDownloadDao, FakeHttpStorage> {
         val engine = MultiPartHttpEngine(
             downloadDao = dao,
             storage = storage,
             settings = settings,
-            network = FakeNetwork(),
-            notifications = FakeNotifications()
+            network = network,
+            notifications = notifications
         )
         return Triple(engine, dao, storage)
     }
@@ -283,7 +297,8 @@ class MultiPartHttpEngineTest {
                 out.flush()
             }
         }.use { server ->
-            val (engine, dao, storage) = createEngine()
+            val notifications = FakeNotifications()
+            val (engine, dao, storage) = createEngine(notifications = notifications)
             val id = "dl-multipart"
             val entity = DownloadEntity(
                 id = id,
@@ -450,7 +465,8 @@ class MultiPartHttpEngineTest {
                 }
             }
         }.use { server ->
-            val (engine, dao, storage) = createEngine()
+            val notifications = FakeNotifications()
+            val (engine, dao, storage) = createEngine(notifications = notifications)
             val id = "dl-pause-resume"
             val headers = mapOf("Cookie" to "session=abc123")
             val entity = DownloadEntity(
@@ -581,7 +597,8 @@ class MultiPartHttpEngineTest {
                 }
             }
         }.use { server ->
-            val (engine, dao, storage) = createEngine()
+            val notifications = FakeNotifications()
+            val (engine, dao, storage) = createEngine(notifications = notifications)
 
             // 1) HTML page error
             val htmlId = "dl-html"
@@ -591,6 +608,7 @@ class MultiPartHttpEngineTest {
             val htmlRes = awaitTerminalStatus(dao, htmlId)
             assertEquals(DownloadStatus.ERROR, htmlRes.status)
             assertTrue(htmlRes.errorMessage?.contains("HTML", ignoreCase = true) == true)
+            assertTrue(notifications.failedEntities.any { it.id == htmlId })
 
             // 2) HTTP 404 error
             val notFoundId = "dl-404"
@@ -622,6 +640,62 @@ class MultiPartHttpEngineTest {
     }
 
     @Test
+    fun `refreshLinkAndResume recovers HTML error download and clears error state`() = runBlocking {
+        val goodPayload = ByteArray(4096) { (it % 199).toByte() }
+        TestHttpServer { req, out, _ ->
+            when (req.path) {
+                "/bad-html" -> {
+                    val html = "<html><body>webpage</body></html>".toByteArray()
+                    val hdr = "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: ${html.size}\r\nConnection: close\r\n\r\n"
+                    out.write(hdr.toByteArray())
+                    out.write(html)
+                    out.flush()
+                }
+                "/good-file" -> {
+                    val range = parseRangeHeader(req.headers["range"])
+                    if (range != null) {
+                        writeBytesRangeResponse(out, goodPayload, range.first, range.second)
+                    } else {
+                        val hdr = "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: ${goodPayload.size}\r\nAccept-Ranges: bytes\r\nConnection: close\r\n\r\n"
+                        out.write(hdr.toByteArray())
+                        out.write(goodPayload)
+                        out.flush()
+                    }
+                }
+                else -> {
+                    out.write("HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".toByteArray())
+                    out.flush()
+                }
+            }
+        }.use { server ->
+            val notifications = FakeNotifications()
+            val (engine, dao, _) = createEngine(notifications = notifications)
+            val id = "dl-refresh-html"
+            val entity = DownloadEntity(id, url = server.url("/bad-html"), fileName = "Cosmic.Samson.mkv")
+            dao.upsert(entity)
+            engine.enqueue(entity, emptyMap(), 2)
+
+            val errState = awaitTerminalStatus(dao, id)
+            assertEquals(DownloadStatus.ERROR, errState.status)
+            assertTrue(errState.errorMessage?.contains("HTML", ignoreCase = true) == true)
+
+            engine.refreshLinkAndResume(
+                id = id,
+                newUrl = server.url("/good-file"),
+                newHeaders = mapOf("Cookie" to "auth=1"),
+                newTotalBytes = goodPayload.size.toLong(),
+                newConnections = 4,
+                newSourceType = com.velocitydm.core.storage.model.DownloadSourceType.BROWSER
+            )
+            val doneState = awaitTerminalStatus(dao, id)
+            assertEquals(DownloadStatus.COMPLETED, doneState.status)
+            assertEquals(goodPayload.size.toLong(), doneState.downloadedBytes)
+            assertEquals(null, doneState.errorMessage)
+            assertEquals(com.velocitydm.core.storage.model.DownloadSourceType.BROWSER, doneState.sourceType)
+        }
+    }
+
+    @Test
     fun `cancel unblocks stalled stream immediately and cleans up staging files and DB row`() = runBlocking {
         val streamStarted = CountDownLatch(1)
 
@@ -641,7 +715,8 @@ class MultiPartHttpEngineTest {
                 Thread.sleep(20_000L)
             }
         }.use { server ->
-            val (engine, dao, storage) = createEngine()
+            val notifications = FakeNotifications()
+            val (engine, dao, storage) = createEngine(notifications = notifications)
             val id = "dl-cancel"
             val entity = DownloadEntity(
                 id = id,
@@ -797,6 +872,192 @@ class MultiPartHttpEngineTest {
             )
             val exportedFile = File(java.net.URI(finished.finalUri!!))
             assertArrayEquals(payload, exportedFile.readBytes())
+        }
+    }
+
+    @Test
+    fun `large multipart download caps partsProgress to connection count instead of 48 ticks`() = runBlocking {
+        val payload = ByteArray(18 * 1024 * 1024) { idx -> ((idx * 17 + 3) and 0xFF).toByte() }
+        val partRanges = CopyOnWriteArrayList<Pair<Long, Long>>()
+
+        TestHttpServer { req, out, _ ->
+            val range = parseRangeHeader(req.headers["range"])
+            if (range != null) {
+                if (!(range.first == 0L && range.second == 0L)) {
+                    partRanges.add(range)
+                }
+                writeBytesRangeResponse(out, payload, range.first, range.second)
+            } else {
+                val hdr = "HTTP/1.1 200 OK\r\nContent-Length: ${payload.size}\r\nConnection: close\r\n\r\n"
+                out.write(hdr.toByteArray())
+                out.write(payload)
+                out.flush()
+            }
+        }.use { server ->
+            val (engine, dao, _) = createEngine()
+            val id = "dl-18mb-segments"
+            val entity = DownloadEntity(
+                id = id,
+                url = server.url("/large.bin"),
+                fileName = "large.bin",
+                sourceType = DownloadSourceType.HTTP,
+                connections = 10
+            )
+            dao.upsert(entity)
+
+            assertTrue(engine.enqueue(entity, emptyMap(), maxConnections = 10))
+            val finished = awaitTerminalStatus(dao, id, timeoutMs = 20_000L)
+
+            assertEquals(DownloadStatus.COMPLETED, finished.status)
+            assertEquals(10, finished.connections)
+            val segments = finished.partsProgress.orEmpty().split(",").filter { it.isNotBlank() }
+            assertTrue("Expected <= 16 progress segments, got ${segments.size}: ${finished.partsProgress}", segments.size <= 16)
+            assertTrue("Expected >= 10 progress segments, got ${segments.size}", segments.size >= 10)
+            val exportedFile = File(java.net.URI(finished.finalUri!!))
+            assertArrayEquals(payload, exportedFile.readBytes())
+        }
+    }
+
+    @Test
+    fun `mobile only download bills cellular bytes even across transient IO retries`() = runBlocking {
+        val payload = ByteArray(1_400_000) { idx -> ((idx * 11 + 9) and 0xFF).toByte() }
+        val dropFirstPartOnce = AtomicBoolean(true)
+
+        TestHttpServer { req, out, _ ->
+            val range = parseRangeHeader(req.headers["range"])
+            if (range != null) {
+                if (range.first == 0L && range.second > 0L && dropFirstPartOnce.compareAndSet(true, false)) {
+                    // Send partial response then abruptly drop connection to force retry
+                    val hdr = "HTTP/1.1 206 Partial Content\r\n" +
+                        "Content-Range: bytes 0-${range.second}/${payload.size}\r\n" +
+                        "Content-Length: ${range.second + 1}\r\nConnection: close\r\n\r\n"
+                    out.write(hdr.toByteArray())
+                    out.write(payload, 0, 8192)
+                    out.flush()
+                    return@TestHttpServer
+                }
+                writeBytesRangeResponse(out, payload, range.first, range.second)
+            } else {
+                val hdr = "HTTP/1.1 200 OK\r\nContent-Length: ${payload.size}\r\nConnection: close\r\n\r\n"
+                out.write(hdr.toByteArray())
+                out.write(payload)
+                out.flush()
+            }
+        }.use { server ->
+            val fakeNet = FakeNetwork(defaultTransportCellular = true)
+            val (engine, dao, _) = createEngine(network = fakeNet)
+            val id = "dl-mobile-only"
+            val entity = DownloadEntity(
+                id = id,
+                url = server.url("/mobile.bin"),
+                fileName = "mobile.bin",
+                sourceType = DownloadSourceType.HTTP,
+                connections = 4
+            )
+            dao.upsert(entity)
+
+            assertTrue(engine.enqueue(entity, emptyMap(), maxConnections = 4))
+            val finished = awaitTerminalStatus(dao, id, timeoutMs = 15_000L)
+
+            assertEquals(DownloadStatus.COMPLETED, finished.status)
+            assertEquals(0L, fakeNet.wifiBytes.get())
+            assertTrue("Expected cellularBytes >= payload size, got ${fakeNet.cellularBytes.get()}", fakeNet.cellularBytes.get() >= payload.size)
+            val segments = finished.partsProgress.orEmpty().split(",").filter { it.isNotBlank() }
+            assertTrue("Expected all mobile segments tagged C, got ${finished.partsProgress}", segments.all { it.startsWith("C:") })
+            assertArrayEquals(payload, File(java.net.URI(finished.finalUri!!)).readBytes())
+        }
+    }
+
+    @Test
+    fun `parallel workers open distinct concurrent sockets simultaneously`() = runBlocking {
+        val payload = ByteArray(1_600_000) { idx -> ((idx * 7 + 1) and 0xFF).toByte() }
+        val concurrentBarrier = CountDownLatch(4)
+
+        TestHttpServer { req, out, _ ->
+            val range = parseRangeHeader(req.headers["range"])
+            if (range != null && !(range.first == 0L && range.second == 0L)) {
+                concurrentBarrier.countDown()
+                // Hold each socket briefly until all 4 workers are connected simultaneously
+                assertTrue("Expected 4 concurrent sockets", concurrentBarrier.await(5, TimeUnit.SECONDS))
+                writeBytesRangeResponse(out, payload, range.first, range.second)
+            } else if (range != null) {
+                writeBytesRangeResponse(out, payload, range.first, range.second)
+            } else {
+                val hdr = "HTTP/1.1 200 OK\r\nContent-Length: ${payload.size}\r\nConnection: close\r\n\r\n"
+                out.write(hdr.toByteArray())
+                out.write(payload)
+                out.flush()
+            }
+        }.use { server ->
+            val (engine, dao, _) = createEngine()
+            val id = "dl-concurrent-sockets"
+            val entity = DownloadEntity(
+                id = id,
+                url = server.url("/concurrent.bin"),
+                fileName = "concurrent.bin",
+                sourceType = DownloadSourceType.HTTP,
+                connections = 4
+            )
+            dao.upsert(entity)
+
+            assertTrue(engine.enqueue(entity, emptyMap(), maxConnections = 4))
+            val finished = awaitTerminalStatus(dao, id, timeoutMs = 15_000L)
+
+            assertEquals(DownloadStatus.COMPLETED, finished.status)
+            assertEquals(0L, concurrentBarrier.count)
+            assertArrayEquals(payload, File(java.net.URI(finished.finalUri!!)).readBytes())
+        }
+    }
+
+    @Test
+    fun `stalled final tail socket recovers rapidly without waiting full read timeout`() = runBlocking {
+        val payload = ByteArray(1_600_000) { idx -> ((idx * 13 + 7) and 0xFF).toByte() }
+        val stallTailOnce = AtomicBoolean(true)
+
+        TestHttpServer { req, out, _ ->
+            val range = parseRangeHeader(req.headers["range"])
+            if (range != null && range.first >= 800_000L && !(range.first == 0L && range.second == 0L) && stallTailOnce.compareAndSet(true, false)) {
+                val clampedEnd = range.second.coerceAtMost(payload.size.toLong() - 1L)
+                val len = (clampedEnd - range.first + 1L).toInt()
+                val hdr = "HTTP/1.1 206 Partial Content\r\n" +
+                    "Content-Range: bytes ${range.first}-$clampedEnd/${payload.size}\r\n" +
+                    "Content-Length: $len\r\nConnection: close\r\n\r\n"
+                out.write(hdr.toByteArray())
+                // Send everything except the final 150 KB (< 256 KB!), then stall silently until client cancels
+                val sendBeforeStall = (len - 150_000).coerceAtLeast(16_384)
+                out.write(payload, range.first.toInt(), sendBeforeStall)
+                out.flush()
+                runCatching { Thread.sleep(10_000L) }
+                return@TestHttpServer
+            }
+            if (range != null) {
+                writeBytesRangeResponse(out, payload, range.first, range.second)
+            } else {
+                val hdr = "HTTP/1.1 200 OK\r\nContent-Length: ${payload.size}\r\nConnection: close\r\n\r\n"
+                out.write(hdr.toByteArray())
+                out.write(payload)
+                out.flush()
+            }
+        }.use { server ->
+            val (engine, dao, _) = createEngine()
+            val id = "dl-tail-stall"
+            val entity = DownloadEntity(
+                id = id,
+                url = server.url("/tailstall.bin"),
+                fileName = "tailstall.bin",
+                sourceType = DownloadSourceType.HTTP,
+                connections = 2
+            )
+            dao.upsert(entity)
+
+            val startedAt = System.currentTimeMillis()
+            assertTrue(engine.enqueue(entity, emptyMap(), maxConnections = 2))
+            val finished = awaitTerminalStatus(dao, id, timeoutMs = 8_500L)
+            val elapsedMs = System.currentTimeMillis() - startedAt
+
+            assertEquals(DownloadStatus.COMPLETED, finished.status)
+            assertTrue("Expected rapid tail recovery under 8s, took ${elapsedMs}ms", elapsedMs < 8_000L)
+            assertArrayEquals(payload, File(java.net.URI(finished.finalUri!!)).readBytes())
         }
     }
 }

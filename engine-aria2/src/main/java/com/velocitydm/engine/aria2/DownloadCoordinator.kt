@@ -55,6 +55,7 @@ class DownloadCoordinator @Inject constructor(
     private val torrentNetMergeRelay: TorrentNetMergeRelay,
     private val networkMonitor: NetworkMonitor,
     private val multiPartHttpEngine: MultiPartHttpEngine,
+    private val hlsStreamDownloader: HlsStreamDownloader,
     private val notificationManager: DownloadNotificationManager
 ) {
     companion object {
@@ -103,12 +104,14 @@ class DownloadCoordinator @Inject constructor(
             customSafTreeUri = customSafTreeUri
         )
         downloadDao.upsert(initialEntity)
+        notificationManager.requestImmediateRefresh()
 
         try {
             if (sourceType == DownloadSourceType.SOCIAL_MEDIA) {
                 error("Social media downloads must use YtDlpExtractor")
             }
             DownloadForegroundService.start(context)
+            notificationManager.requestImmediateRefresh()
 
             val isMagnetOrTorrent = sourceType == DownloadSourceType.TORRENT ||
                 MagnetUtils.isMagnetUri(trimmedUrl) ||
@@ -190,24 +193,31 @@ class DownloadCoordinator @Inject constructor(
         } catch (err: Throwable) {
             val latest = downloadDao.getById(id)
             if (latest != null && latest.status != DownloadStatus.COMPLETED) {
-                downloadDao.upsert(
-                    latest.copy(
-                        status = DownloadStatus.ERROR,
-                        errorMessage = err.message ?: "Failed to start download"
-                    )
+                val errorEntity = latest.copy(
+                    status = DownloadStatus.ERROR,
+                    errorMessage = err.message ?: "Failed to start download"
                 )
+                downloadDao.upsert(errorEntity)
+                notificationManager.showErrorNotification(errorEntity)
             }
             notificationManager.requestImmediateRefresh()
             Result.failure(err)
         }
     }
 
+    private fun isHlsUrl(url: String): Boolean =
+        url.substringBefore('#').substringBefore('?').lowercase().endsWith(".m3u8")
+
     suspend fun pause(entity: DownloadEntity) {
         val current = downloadDao.getById(entity.id) ?: entity
         if (current.status == DownloadStatus.COMPLETED) return
         val gid = current.gid
         if (gid == null) {
-            multiPartHttpEngine.pause(current.id)
+            if (hlsStreamDownloader.isSessionActive(current.id) || isHlsUrl(current.url)) {
+                hlsStreamDownloader.pause(current.id)
+            } else {
+                multiPartHttpEngine.pause(current.id)
+            }
         } else {
             rpcClient.pause(gid)
             rpcClient.saveSession()
@@ -226,12 +236,17 @@ class DownloadCoordinator @Inject constructor(
         ) {
             return
         }
+        notificationManager.clearErrorMarker(current.id)
         notificationManager.dismissProgressNotification(current.id)
         val gid = current.gid
         val isTorrent = current.sourceType == DownloadSourceType.TORRENT ||
             MagnetUtils.isMagnetUri(current.url) ||
             MagnetUtils.isTorrentUrl(current.url)
 
+        if (gid == null && !isTorrent && isHlsUrl(current.url)) {
+            hlsStreamDownloader.resumeEntity(current)
+            return
+        }
         if (gid == null && !isTorrent && multiPartHttpEngine.resume(current.id)) {
             DownloadForegroundService.start(context)
             return
@@ -453,13 +468,13 @@ class DownloadCoordinator @Inject constructor(
             DownloadForegroundService.start(context)
             notificationManager.requestImmediateRefresh()
         } else {
-            downloadDao.upsert(
-                entity.copy(
-                    status = DownloadStatus.ERROR,
-                    speedBytesPerSec = 0L,
-                    errorMessage = lastErr?.message ?: "Failed to resume torrent"
-                )
+            val errorEntity = entity.copy(
+                status = DownloadStatus.ERROR,
+                speedBytesPerSec = 0L,
+                errorMessage = lastErr?.message ?: "Failed to resume torrent"
             )
+            downloadDao.upsert(errorEntity)
+            notificationManager.showErrorNotification(errorEntity)
             notificationManager.requestImmediateRefresh()
         }
     }
@@ -471,7 +486,11 @@ class DownloadCoordinator @Inject constructor(
             MagnetUtils.isMagnetUri(current.url) ||
             MagnetUtils.isTorrentUrl(current.url)
         if (gid == null) {
-            multiPartHttpEngine.cancel(current.id)
+            if (hlsStreamDownloader.isSessionActive(current.id) || isHlsUrl(current.url)) {
+                hlsStreamDownloader.cancel(current.id)
+            } else {
+                multiPartHttpEngine.cancel(current.id)
+            }
         } else {
             rpcClient.remove(gid)
             rpcClient.saveSession()
@@ -504,7 +523,14 @@ class DownloadCoordinator @Inject constructor(
     suspend fun refreshDownloadLink(
         entity: DownloadEntity,
         newUrl: String,
-        newReferer: String?
+        newReferer: String?,
+        newCookies: String? = null,
+        newUserAgent: String? = null,
+        newTotalBytes: Long = 0L,
+        newTurboMerge: Boolean? = null,
+        newConnections: Int? = null,
+        newCustomSafTreeUri: String? = null,
+        newSourceType: DownloadSourceType? = null
     ) {
         val current = downloadDao.getById(entity.id) ?: entity
         DownloadForegroundService.start(context)
@@ -514,11 +540,28 @@ class DownloadCoordinator @Inject constructor(
         if (!newReferer.isNullOrBlank()) {
             existingHeaders["Referer"] = newReferer.trim()
         }
+        if (!newCookies.isNullOrBlank()) {
+            existingHeaders["Cookie"] = newCookies.trim()
+        }
+        if (!newUserAgent.isNullOrBlank()) {
+            existingHeaders["User-Agent"] = newUserAgent.trim()
+        }
+
+        notificationManager.clearErrorMarker(current.id)
+        notificationManager.dismissProgressNotification(current.id)
 
         val gid = current.gid
         if (gid == null) {
-            notificationManager.dismissProgressNotification(current.id)
-            multiPartHttpEngine.refreshLinkAndResume(current.id, newUrl, existingHeaders)
+            multiPartHttpEngine.refreshLinkAndResume(
+                id = current.id,
+                newUrl = newUrl,
+                newHeaders = existingHeaders,
+                newTotalBytes = newTotalBytes,
+                newConnections = newConnections,
+                newTurboMerge = newTurboMerge,
+                newCustomSafTreeUri = newCustomSafTreeUri,
+                newSourceType = newSourceType
+            )
         } else {
             rpcClient.remove(gid)
             downloadDao.deleteById(current.id)
@@ -526,13 +569,13 @@ class DownloadCoordinator @Inject constructor(
             enqueueDirectDownload(
                 url = newUrl,
                 fileName = current.fileName,
-                totalBytes = current.totalBytes,
-                sourceType = current.sourceType,
+                totalBytes = if (newTotalBytes > 0L) newTotalBytes else current.totalBytes,
+                sourceType = newSourceType ?: current.sourceType,
                 headers = existingHeaders,
-                turboMerge = current.turboMerge,
+                turboMerge = newTurboMerge ?: current.turboMerge,
                 thumbnailUrl = current.thumbnailUrl,
-                maxConnections = current.connections,
-                customSafTreeUri = current.customSafTreeUri
+                maxConnections = newConnections ?: current.connections,
+                customSafTreeUri = newCustomSafTreeUri ?: current.customSafTreeUri
             )
         }
     }
@@ -846,6 +889,7 @@ class DownloadCoordinator @Inject constructor(
     suspend fun applyGlobalSpeedLimit(kbps: Int) = withContext(Dispatchers.IO) {
         val safeKbps = kbps.coerceAtLeast(0)
         multiPartHttpEngine.setGlobalSpeedLimitKbps(safeKbps)
+        hlsStreamDownloader.setGlobalSpeedLimitKbps(safeKbps)
         if (processManager.isRunning()) {
             rpcClient.changeGlobalOption(
                 mapOf("max-overall-download-limit" to if (safeKbps > 0) "${safeKbps}K" else "0")

@@ -27,6 +27,7 @@ internal interface NetMergeState {
     val cellularNetwork: Network?
     val turboMergeEnabled: Boolean
     fun isCellularCapReached(): Boolean
+    fun isDefaultTransportCellular(): Boolean = false
     fun getSpeedRatio(): Pair<Long, Long>
     fun recordBytes(isCellular: Boolean, bytes: Long)
     fun recordProxyBytes(isCellular: Boolean, bytes: Long) = recordBytes(isCellular, bytes)
@@ -75,12 +76,27 @@ class NetworkMonitor @Inject constructor(
 
     private val wifiCallback = object : ConnectivityManager.NetworkCallback() {
         override fun onAvailable(network: Network) {
-            wifiNetwork = network
+            updateWifiFromCallback(network)
+        }
+
+        override fun onCapabilitiesChanged(network: Network, networkCapabilities: NetworkCapabilities) {
+            if (isWifiUsable(network, networkCapabilities)) {
+                wifiNetwork = network
+            } else if (wifiNetwork == network) {
+                wifiNetwork = activeWifiNetwork()
+            }
             refreshSnapshot()
         }
 
         override fun onLost(network: Network) {
-            if (wifiNetwork == network) wifiNetwork = null
+            if (wifiNetwork == network) {
+                wifiNetwork = activeWifiNetwork(excluding = network)
+            }
+            refreshSnapshot()
+        }
+
+        override fun onUnavailable() {
+            wifiNetwork = activeWifiNetwork()
             refreshSnapshot()
         }
     }
@@ -91,8 +107,26 @@ class NetworkMonitor @Inject constructor(
             refreshSnapshot()
         }
 
+        override fun onCapabilitiesChanged(network: Network, networkCapabilities: NetworkCapabilities) {
+            if (networkCapabilities.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR) &&
+                networkCapabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+            ) {
+                cellularNetwork = network
+            } else if (cellularNetwork == network) {
+                cellularNetwork = activeCellularNetwork(excluding = network)
+            }
+            refreshSnapshot()
+        }
+
         override fun onLost(network: Network) {
-            if (cellularNetwork == network) cellularNetwork = null
+            if (cellularNetwork == network) {
+                cellularNetwork = activeCellularNetwork(excluding = network)
+            }
+            refreshSnapshot()
+        }
+
+        override fun onUnavailable() {
+            cellularNetwork = activeCellularNetwork()
             refreshSnapshot()
         }
     }
@@ -109,11 +143,12 @@ class NetworkMonitor @Inject constructor(
         scope.launch {
             while (isActive) {
                 delay(1000L)
+                revalidateTrackedNetworks()
                 val wSpeed = wifiWindowBytes.getAndSet(0L)
                 val cSpeed = cellularWindowBytes.getAndSet(0L)
                 lastProxySpeed = proxyWindowBytes.getAndSet(0L)
-                if (wSpeed > 0L) lastWifiSpeed = wSpeed
-                if (cSpeed > 0L) lastCellularSpeed = cSpeed
+                lastWifiSpeed = if (wSpeed > 0L) wSpeed else maxOf(1L, lastWifiSpeed / 2L)
+                lastCellularSpeed = if (cSpeed > 0L) cSpeed else maxOf(1L, lastCellularSpeed / 2L)
 
                 val pendingPersist = unsavedCellularBytes.get()
                 if (pendingPersist > 0L) {
@@ -172,7 +207,7 @@ class NetworkMonitor @Inject constructor(
 
         if (!wifiCallbackRegistered) {
             try {
-                cm.requestNetwork(wifiReq, wifiCallback)
+                cm.registerNetworkCallback(wifiReq, wifiCallback)
                 wifiCallbackRegistered = true
             } catch (_: SecurityException) {
                 wifiNetwork = activeWifiNetwork()
@@ -219,7 +254,8 @@ class NetworkMonitor @Inject constructor(
 
     override fun recordBytes(isCellular: Boolean, bytes: Long) {
         if (bytes <= 0L) return
-        if (isCellular) {
+        val effectiveCellular = isCellular || (wifiNetwork == null && isDefaultTransportCellular())
+        if (effectiveCellular) {
             cellularWindowBytes.addAndGet(bytes)
             cellularSessionBytes.addAndGet(bytes)
             unsavedCellularBytes.addAndGet(bytes)
@@ -231,10 +267,22 @@ class NetworkMonitor @Inject constructor(
         }
     }
 
-    fun isDefaultTransportCellular(): Boolean {
+    override fun isDefaultTransportCellular(): Boolean {
         val activeCaps = cm.activeNetwork?.let { runCatching { cm.getNetworkCapabilities(it) }.getOrNull() }
-        return activeCaps?.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR) == true &&
-            activeCaps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) == false
+        if (activeCaps != null) {
+            if (activeCaps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR) &&
+                !activeCaps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)
+            ) {
+                return true
+            }
+            if (activeCaps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)) {
+                return false
+            }
+            if (activeCaps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)) {
+                return wifiNetwork == null && cellularNetwork != null
+            }
+        }
+        return wifiNetwork == null && cellularNetwork != null
     }
 
     override fun setProxyRunning(running: Boolean) {
@@ -275,24 +323,81 @@ class NetworkMonitor @Inject constructor(
 
     override fun getSpeedRatio(): Pair<Long, Long> = lastWifiSpeed to lastCellularSpeed
 
-    private fun activeWifiNetwork(): Network? {
-        val active = cm.activeNetwork ?: return null
-        val caps = runCatching { cm.getNetworkCapabilities(active) }.getOrNull() ?: return null
-        if (caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)) return active
-        @Suppress("DEPRECATION")
-        return cm.allNetworks.firstOrNull { net ->
-            val nc = runCatching { cm.getNetworkCapabilities(net) }.getOrNull()
-            nc != null && nc.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) &&
-                nc.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+    private fun updateWifiFromCallback(network: Network) {
+        val caps = runCatching { cm.getNetworkCapabilities(network) }.getOrNull()
+        if (caps == null || isWifiUsable(network, caps)) {
+            wifiNetwork = network
+        } else if (wifiNetwork == network) {
+            wifiNetwork = activeWifiNetwork(excluding = network)
+        }
+        refreshSnapshot()
+    }
+
+    private fun isWifiUsable(network: Network, caps: NetworkCapabilities): Boolean {
+        if (!caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)) return false
+        if (!caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)) return false
+        // If Android auto-switched default route away from Wi-Fi (e.g. unvalidated / no-internet Wi-Fi),
+        // don't treat that unvalidated Wi-Fi as usable.
+        if (caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)) return true
+        val active = cm.activeNetwork ?: return true
+        if (active == network) return true
+        val activeCaps = runCatching { cm.getNetworkCapabilities(active) }.getOrNull() ?: return true
+        return activeCaps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)
+    }
+
+    private fun revalidateTrackedNetworks() {
+        val currentWifi = wifiNetwork
+        if (currentWifi != null) {
+            val caps = runCatching { cm.getNetworkCapabilities(currentWifi) }.getOrNull()
+            if (caps == null || !isWifiUsable(currentWifi, caps)) {
+                wifiNetwork = activeWifiNetwork(excluding = currentWifi)
+            }
+        } else {
+            wifiNetwork = activeWifiNetwork()
+        }
+
+        val currentCell = cellularNetwork
+        if (currentCell != null) {
+            val caps = runCatching { cm.getNetworkCapabilities(currentCell) }.getOrNull()
+            if (caps == null ||
+                !caps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR) ||
+                !caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+            ) {
+                cellularNetwork = activeCellularNetwork(excluding = currentCell)
+            }
+        } else {
+            cellularNetwork = activeCellularNetwork()
         }
     }
 
-    private fun activeCellularNetwork(): Network? {
-        val active = cm.activeNetwork ?: return null
-        val caps = runCatching { cm.getNetworkCapabilities(active) }.getOrNull() ?: return null
-        if (caps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR)) return active
+    private fun activeWifiNetwork(excluding: Network? = null): Network? {
+        val active = cm.activeNetwork
+        if (active != null && active != excluding) {
+            val caps = runCatching { cm.getNetworkCapabilities(active) }.getOrNull()
+            if (caps != null && isWifiUsable(active, caps)) return active
+        }
         @Suppress("DEPRECATION")
         return cm.allNetworks.firstOrNull { net ->
+            if (net == excluding) return@firstOrNull false
+            val nc = runCatching { cm.getNetworkCapabilities(net) }.getOrNull()
+            nc != null && isWifiUsable(net, nc)
+        }
+    }
+
+    private fun activeCellularNetwork(excluding: Network? = null): Network? {
+        val active = cm.activeNetwork
+        if (active != null && active != excluding) {
+            val caps = runCatching { cm.getNetworkCapabilities(active) }.getOrNull()
+            if (caps != null &&
+                caps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR) &&
+                caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+            ) {
+                return active
+            }
+        }
+        @Suppress("DEPRECATION")
+        return cm.allNetworks.firstOrNull { net ->
+            if (net == excluding) return@firstOrNull false
             val nc = runCatching { cm.getNetworkCapabilities(net) }.getOrNull()
             nc != null && nc.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR) &&
                 nc.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
